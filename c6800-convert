@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Convert a Cisco Catalyst C6800IA (Instant Access) switch into a standalone Catalyst 2960-X.
+Run ./c6800-convert --help for options, or just ./c6800-convert for the guided walkthrough."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from c6800conv.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+# session output (logs, reports, firmware backups)
+c6800-session-*/
+# firmware is Cisco-licensed: never commit it
+*.bin
+*.tar
+*.md5
+*.md5sum
+__pycache__/
+*.pyc

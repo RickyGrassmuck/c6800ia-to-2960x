@@ -1,0 +1,202 @@
+"""TFTP/DHCP for the switch link.
+
+* dnsmasq (run in the foreground with its own settings only, `--conf-file=/dev/null`)
+  serves files read-only over TFTP and hands out DHCP addresses to test devices plugged
+  into the switch. `--bind-dynamic` lets it start before the link has an address.
+* tftp_receive.py (upload-only TFTP) is swapped in briefly to back up the old firmware,
+  because dnsmasq can't receive files. Both use UDP port 69, so never at the same time.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+from .system import popen, run, which
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PIDFILE = "/run/c6800-convert-dnsmasq.pid"
+LEASEFILE = "/run/c6800-convert-dnsmasq.leases"
+
+
+class _Proc:
+    """A sudo'd background process whose output lines are logged and kept for searching."""
+
+    def __init__(self, label: str, logpath: str):
+        self.label = label
+        self.logpath = logpath
+        self.proc: subprocess.Popen | None = None
+        self.lines: list[tuple[float, str]] = []
+        self._lock = threading.Lock()
+
+    def _start(self, cmd: list[str]) -> None:
+        self.proc = popen(cmd, sudo=True)
+        threading.Thread(target=self._pump, daemon=True, name=f"{self.label}-out").start()
+
+    def _pump(self) -> None:
+        with open(self.logpath, "a") as log:
+            for line in self.proc.stdout:
+                line = line.rstrip("\n")
+                log.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+                log.flush()
+                with self._lock:
+                    self.lines.append((time.time(), line))
+
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def since(self, t: float) -> list[str]:
+        with self._lock:
+            return [l for ts, l in self.lines if ts >= t]
+
+    def tail(self, n: int = 5) -> str:
+        with self._lock:
+            return "\n".join(l for _, l in self.lines[-n:])
+
+    def stop(self, pid_hint: int | None = None) -> None:
+        if not self.running():
+            return
+        self.proc.terminate()            # sudo relays SIGTERM to the command
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            if pid_hint:
+                run(["kill", str(pid_hint)], sudo=True, check=False)
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+class Dnsmasq(_Proc):
+    def __init__(self, ui, net, tftp_root: str, logpath: str, dhcp: bool = True):
+        super().__init__("dnsmasq", logpath)
+        self.ui, self.net, self.tftp_root, self.dhcp = ui, net, tftp_root, dhcp
+
+    def start(self) -> None:
+        exe = which("dnsmasq")
+        if not exe:
+            raise RuntimeError("dnsmasq is not installed (Fedora: sudo dnf install dnsmasq; "
+                               "Debian/Ubuntu: sudo apt install dnsmasq-base)")
+        cmd = [exe, "--no-daemon", "--conf-file=/dev/null", "--port=0",
+               f"--interface={self.net.iface}", "--bind-dynamic", f"--pid-file={PIDFILE}",
+               "--log-facility=-", "--enable-tftp", f"--tftp-root={self.tftp_root}"]
+        if self.dhcp and self.net.dhcp_range:
+            lo, hi = self.net.dhcp_range
+            cmd += [f"--dhcp-range={lo},{hi},{self.net.netmask},1h",
+                    "--dhcp-option=3", "--dhcp-option=6",            # no gateway, no DNS
+                    f"--dhcp-leasefile={LEASEFILE}"]
+        self._start(cmd)
+        time.sleep(1.5)
+        if not self.running():
+            raise RuntimeError(f"dnsmasq exited immediately:\n{self.tail(10)}\n"
+                               f"(Another TFTP/DHCP server using port 69/67 on all interfaces? "
+                               f"Check: sudo ss -ulpn | grep -E ':(69|67) ')")
+        self.ui.ok(f"dnsmasq running: TFTP from {self.tftp_root}"
+                   + (f", DHCP {self.net.dhcp_range[0]}-{self.net.dhcp_range[1]}" if self.dhcp and self.net.dhcp_range else "")
+                   + f" (log: {self.logpath})")
+
+    def stop(self) -> None:
+        pid = None
+        try:
+            pid = int(open(PIDFILE).read().strip())
+        except (OSError, ValueError):
+            pass
+        super().stop(pid)
+
+    def leases_since(self, t: float) -> list[tuple[str, str, str]]:
+        """[(ip, mac, hostname)] from DHCPACK lines logged after time t."""
+        out = []
+        for line in self.since(t):
+            m = re.search(r"DHCPACK\([^)]*\) (\d+\.\d+\.\d+\.\d+) ([0-9a-f:]{17}) ?(\S*)", line)
+            if m:
+                out.append((m.group(1), m.group(2), m.group(3)))
+        return out
+
+
+class Receiver(_Proc):
+    """Upload-only TFTP server (tftp_receive.py) bound to the PC's link address."""
+
+    def __init__(self, ui, net, dest: str, logpath: str):
+        super().__init__("tftp-receive", logpath)
+        self.ui, self.net, self.dest = ui, net, dest
+        self.pid: int | None = None
+
+    def start(self) -> None:
+        os.makedirs(self.dest, exist_ok=True)
+        self._start([sys.executable, "-I", os.path.join(HERE, "tftp_receive.py"),
+                     self.net.pc_ip, self.dest, str(os.getuid()), str(os.getgid())])
+        t0 = time.time()
+        while time.time() - t0 < 5:
+            for line in self.since(t0 - 1):
+                m = re.search(r"listening .* pid (\d+)", line)
+                if m:
+                    self.pid = int(m.group(1))
+                    return
+            if not self.running():
+                break
+            time.sleep(0.2)
+        raise RuntimeError(f"upload TFTP server didn't start:\n{self.tail(10)}")
+
+    def wait_done(self, name: str, since: float, timeout: float = 60) -> str | None:
+        """Wait for 'DONE <name>' (returns the saved path) or a failure line (returns None)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for line in self.since(since):
+                if line.startswith(f"DONE {name}:"):
+                    return line.rsplit("-> ", 1)[-1]
+                if "TIMEOUT" in line or "client error" in line:
+                    return None
+            time.sleep(0.5)
+        return None
+
+    def stop(self) -> None:
+        super().stop(self.pid)
+
+
+def stage_tftp_root(ui, root: str, files: dict[str, str]) -> None:
+    """Copy files into the TFTP root (as root, world-readable so dnsmasq can serve them
+    after dropping privileges). files: {relative path in root: local source}."""
+    run(["install", "-d", "-m", "0755", root], sudo=True)
+    for rel, src in files.items():
+        dst = os.path.join(root, rel)
+        if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src) and _same(src, dst):
+            continue
+        run(["install", "-D", "-m", "0644", src, dst], sudo=True)
+    if which("restorecon"):
+        run(["restorecon", "-R", root], sudo=True, check=False)   # SELinux label for tftp files
+    ui.ok(f"TFTP root {root}: {', '.join(sorted(files))}")
+
+
+def _same(a: str, b: str) -> bool:
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        while True:
+            x, y = fa.read(1 << 20), fb.read(1 << 20)
+            if x != y:
+                return False
+            if not x:
+                return True
+
+
+def remove_tftp_root(root: str) -> None:
+    if os.path.isdir(root) and os.path.basename(root.rstrip("/")) == "c6800-convert":
+        run(["rm", "-rf", "--", root], sudo=True, check=False)
+
+
+def port_conflicts() -> list[str]:
+    """Listeners on UDP 69 that would stop dnsmasq's TFTP from binding."""
+    if not shutil.which("ss"):
+        return []
+    p = run(["ss", "-H", "-uln"], check=False)
+    bad = []
+    for line in p.stdout.splitlines():
+        cols = line.split()
+        if len(cols) >= 4:
+            host, _, port = cols[3].rpartition(":")
+            if port == "69" and host.split("%")[0] in ("0.0.0.0", "*", "[::]"):
+                bad.append(cols[3])
+    return bad
