@@ -33,6 +33,8 @@ import re
 import tarfile
 from dataclasses import dataclass, field
 
+from .switch import SwitchError, cli_path
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATCH_DIR = os.path.join(HERE, "webui_patches")
 TFTP_SUBDIR = "webui-patch"
@@ -138,8 +140,16 @@ def build(patches: list[PatchDef], untested: list[str], tar_path: str, image_bas
         return ps
     prefix = f"{image_base}/html/"
     with tarfile.open(tar_path, "r:") as tf:
-        members = {m.name[len(prefix):]: m for m in tf.getmembers()
-                   if m.isfile() and m.name.startswith(prefix) and _safe_rel(m.name)}
+        members = {}
+        for m in tf.getmembers():
+            if not (m.isfile() and m.name.startswith(prefix) and _safe_rel(m.name)):
+                continue
+            rel = m.name[len(prefix):]
+            try:
+                cli_path(rel, "web UI file")       # these names end up in switch commands
+            except SwitchError:
+                continue                           # never patched; it can't be copied safely
+            members[rel] = m
         if not members:
             warn("This tar has no web UI files; nothing to patch.")
             return ps
@@ -172,7 +182,10 @@ def build(patches: list[PatchDef], untested: list[str], tar_path: str, image_bas
                 continue
             for pre in p.prepend:
                 code = p.asset(pre["file"])
-                target = pre["to"]
+                try:
+                    target = cli_path(pre["to"], f"patch {p.id} 'prepend.to'")
+                except SwitchError as e:
+                    raise WebUIPatchError(str(e))
                 if target in members:
                     work[target] = code + work.get(target, current.get(target) or text_of(target))
                 elif pre.get("if_missing", "each-changed-file") == "each-changed-file":
@@ -218,6 +231,7 @@ def deploy(sw, ui, pc_ip: str, image_dir: str, ps: PatchSet) -> list[str]:
         sw.config(["file prompt quiet"])
         try:
             for rel in todo:
+                cli_path(rel, "web UI file")
                 r = sw.ios(f"copy tftp://{pc_ip}/{TFTP_SUBDIR}/{rel} {html}/{rel}", timeout=180, check=False,
                            answers=[(r"Destination filename \[[^\]]*\]\? ?$", ""), (r"\[confirm\] ?$", "")])
                 if "bytes copied" not in r.output:

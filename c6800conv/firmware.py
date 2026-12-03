@@ -157,6 +157,33 @@ def _load_tar(path: str, workdir: str, say) -> Firmware:
                     tar_path=path, tar_size=os.path.getsize(path))
 
 
+_TAR_ENTRY = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
+
+
+def check_backup_tar(tar_path: str) -> None:
+    """A restore unpacks the whole tar onto the switch (`archive tar /xtract`), so every entry
+    must be a plain file or folder with a safe relative name: no links, devices, absolute
+    paths or '..'. Raises FirmwareError otherwise."""
+    try:
+        with tarfile.open(tar_path, "r:") as tf:
+            members = tf.getmembers()
+    except tarfile.TarError as e:
+        raise FirmwareError(f"{tar_path}: not a readable tar file ({e})")
+    if not members:
+        raise FirmwareError(f"{tar_path}: empty tar file")
+    bad = []
+    for m in members:
+        name = m.name.rstrip("/")
+        if not (m.isfile() or m.isdir()):
+            bad.append(f"{m.name!r} (not a plain file or folder)")
+        elif not _TAR_ENTRY.fullmatch(name) or not _safe_rel(name) or \
+                any(part in (".", "..") for part in name.split("/")):
+            bad.append(f"{m.name!r} (unsafe name)")
+    if bad:
+        raise FirmwareError(f"{tar_path} has entries a restore won't unpack onto the switch: "
+                            + ", ".join(bad[:5]) + (" ..." if len(bad) > 5 else ""))
+
+
 def inner_bin_md5(tar_path: str) -> tuple[str, str, int] | None:
     """For a backup tar made with `archive tar /create` (no top-level directory):
     return (member name, md5, size) of the .bin inside."""

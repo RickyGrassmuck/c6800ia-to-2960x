@@ -24,6 +24,30 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PIDFILE = "/run/c6800-convert-dnsmasq.pid"
 
 
+def unprivileged_ids() -> tuple[int, int]:
+    """The uid/gid that root-started helpers (dnsmasq, tftp_receive.py) drop to: the user
+    running the script; if the script itself runs as root, the user who ran sudo, else
+    'nobody'. Never root."""
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        s_uid, s_gid = os.environ.get("SUDO_UID", ""), os.environ.get("SUDO_GID", "")
+        if s_uid.isdigit() and s_gid.isdigit() and int(s_uid) != 0:
+            return int(s_uid), int(s_gid)
+        nobody = pwd.getpwnam("nobody")
+        return nobody.pw_uid, nobody.pw_gid
+    return uid, gid
+
+
+def unprivileged_user() -> tuple[str, str]:
+    """unprivileged_ids() as names (dnsmasq's --user/--group take names)."""
+    uid, gid = unprivileged_ids()
+    try:
+        group = grp.getgrgid(gid).gr_name
+    except KeyError:
+        group = str(gid)
+    return pwd.getpwuid(uid).pw_name, group
+
+
 class _Proc:
     """A sudo'd background process whose output lines are logged and kept for searching."""
 
@@ -69,12 +93,30 @@ class _Proc:
         try:
             proc.wait(5)
         except subprocess.TimeoutExpired:
-            if pid_hint:
+            # Fallback for a command that ignored the relayed SIGTERM. Only kill a PID that is
+            # really ours (a child of our sudo process): a stale PID file could name anything.
+            if pid_hint and _descends_from(pid_hint, proc.pid):
                 run(["kill", str(pid_hint)], sudo=True, check=False)
             try:
                 proc.wait(5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+def _descends_from(pid: int, ancestor: int, depth: int = 6) -> bool:
+    """True if `pid` is `ancestor` or one of its descendants (checked via /proc)."""
+    for _ in range(depth):
+        if pid == ancestor:
+            return True
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                stat = f.read()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])    # field 4: parent PID
+        except (OSError, ValueError, IndexError):
+            return False
+        if pid <= 1:
+            return False
+    return False
 
 
 class Dnsmasq(_Proc):
@@ -89,8 +131,8 @@ class Dnsmasq(_Proc):
                                "Debian/Ubuntu: sudo apt install dnsmasq-base)")
         # Drop to the invoking user after binding the ports, so it can read the TFTP root in the
         # session folder (home directories usually aren't readable by the 'dnsmasq' user).
-        cmd = [exe, "--no-daemon", "--conf-file=/dev/null", "--port=0",
-               f"--user={pwd.getpwuid(os.getuid()).pw_name}", f"--group={grp.getgrgid(os.getgid()).gr_name}",
+        user, group = unprivileged_user()
+        cmd = [exe, "--no-daemon", "--conf-file=/dev/null", "--port=0", f"--user={user}", f"--group={group}",
                f"--interface={self.net.iface}", "--bind-dynamic", f"--pid-file={PIDFILE}",
                "--log-facility=-", "--enable-tftp", f"--tftp-root={self.tftp_root}"]
         if self.dhcp and self.net.dhcp_range:
@@ -98,6 +140,8 @@ class Dnsmasq(_Proc):
             # created by us (owned by the user) so dnsmasq can still rewrite it after dropping root
             leasefile = os.path.join(os.path.dirname(os.path.abspath(self.logpath)), "dnsmasq.leases")
             open(leasefile, "a").close()
+            if os.getuid() == 0:
+                os.chown(leasefile, *unprivileged_ids())
             cmd += [f"--dhcp-range={lo},{hi},{self.net.netmask},1h",
                     "--dhcp-option=3", "--dhcp-option=6",            # no gateway, no DNS
                     f"--dhcp-leasefile={leasefile}"]
@@ -114,7 +158,8 @@ class Dnsmasq(_Proc):
     def stop(self, pid_hint: int | None = None) -> None:
         pid = pid_hint
         try:
-            pid = int(open(PIDFILE).read().strip())
+            with open(PIDFILE) as f:
+                pid = int(f.read().strip())
         except (OSError, ValueError):
             pass
         super().stop(pid)
@@ -137,10 +182,16 @@ class Receiver(_Proc):
         self.ui, self.net, self.dest = ui, net, dest
         self.pid: int | None = None
 
-    def start(self) -> None:
+    def start(self, name: str, peer: str, max_bytes: int = 128 * 1024 * 1024) -> None:
+        """Accept exactly `name` from `peer` (the switch). The server drops root to this
+        user right after binding port 69, and exits after one complete upload."""
         os.makedirs(self.dest, exist_ok=True)
+        uid, gid = unprivileged_ids()
+        if os.getuid() == 0:
+            os.chown(self.dest, uid, gid)     # the server writes here after dropping root
         self._start([sys.executable, "-I", os.path.join(HERE, "tftp_receive.py"),
-                     self.net.pc_ip, self.dest, str(os.getuid()), str(os.getgid())])
+                     self.net.pc_ip, self.dest, "--name", name, "--peer", peer,
+                     "--uid", str(uid), "--gid", str(gid), "--max-bytes", str(max_bytes)])
         t0 = time.time()
         while time.time() - t0 < 5:
             for line in self.since(t0 - 1):
@@ -211,10 +262,12 @@ def _same(a: str, b: str) -> bool:
                 return True
 
 
-def remove_tftp_root(root: str) -> bool:
-    """Delete a TFTP root the script created inside a session folder (never anything else)."""
-    if os.path.isdir(root) and os.path.basename(root.rstrip("/")) == "tftp" and \
-            os.path.isfile(os.path.join(os.path.dirname(root.rstrip("/")), "script.log")):
+def remove_tftp_root(root: str, workdir: str) -> bool:
+    """Delete the TFTP folder only if it's the default one this script creates
+    (<workdir>/tftp). A folder given with --tftp-root is never deleted."""
+    default = os.path.join(workdir, "tftp")
+    if os.path.isdir(root) and not os.path.islink(root) and \
+            os.path.realpath(root) == os.path.realpath(default):
         shutil.rmtree(root, ignore_errors=True)
         return True
     return False

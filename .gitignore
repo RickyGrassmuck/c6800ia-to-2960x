@@ -1,9 +1,25 @@
-# session output (logs, reports, firmware backups)
+# Session output. The default folders are c6800-session-*/, but --workdir can point anywhere
+# (even inside this repo), so the files a session writes are ignored by name as well.
+# Logs and reports contain switch serial numbers, MAC addresses and configuration.
 c6800-session-*/
+console.log
+script.log
+dnsmasq.log
+dnsmasq.leases
+tftp-receive.log
+report.md
+report-restore.md
+backup/
+tftp/
+# extracted IOS image and patched web UI files: Cisco's code, never commit it
+firmware/
+
 # firmware is Cisco-licensed: never commit it
 *.bin
 *.tar
+*.tar.part
 *.md5
 *.md5sum
+
 __pycache__/
 *.pyc

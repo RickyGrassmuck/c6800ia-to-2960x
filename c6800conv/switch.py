@@ -13,6 +13,29 @@ class SwitchError(Exception):
     pass
 
 
+# Anything typed onto the console that comes from a file or from the switch goes through these
+# checks: a line break (or other control character) inside a name would end the command early and
+# make the switch run whatever follows, with admin rights.
+_CLI_NAME = re.compile(r"[A-Za-z0-9._-]+")
+_CLI_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
+
+
+def cli_name(value: str, what: str) -> str:
+    """Return value if it's a plain file/folder name (letters, digits, . _ -), else raise."""
+    if not _CLI_NAME.fullmatch(value or "") or value in (".", ".."):
+        raise SwitchError(f"refusing to use {what} {value!r} in a switch command: only letters, "
+                          f"digits and . _ - are allowed")
+    return value
+
+
+def cli_path(value: str, what: str) -> str:
+    """Like cli_name for a relative path with / separators (no '..' parts)."""
+    if not _CLI_PATH.fullmatch(value or "") or any(p in (".", "..") for p in value.split("/")):
+        raise SwitchError(f"refusing to use {what} {value!r} in a switch command: only a relative path "
+                          f"of letters, digits and . _ - is allowed")
+    return value
+
+
 @dataclass
 class FlashEntry:
     name: str
