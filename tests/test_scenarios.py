@@ -24,7 +24,7 @@ EXPECTED_WARNING = "the console goes SILENT for ~13 minutes"   # printed before 
 SCENARIOS = {
     # name: FakeSwitch arguments
     "quiet": dict(state="ios-ia"),
-    "noisy": dict(state="ios-ia", chatter=0.7, prompt_syslog=0.5, seed=3),
+    "noisy": dict(state="ios-ia", chatter=0.7, prompt_syslog=0.5, seed=3, member=2),
     "latency": dict(state="ios-ia", stalls=0.5, stall_max=2.5, cmd_delay=1.0, seed=11),
     "off-noisy-latency": dict(state="off", chatter=0.5, prompt_syslog=0.4, stalls=0.4, stall_max=2.0,
                               cmd_delay=0.7, seed=21),
@@ -32,7 +32,7 @@ SCENARIOS = {
     "storm-1": dict(state="ios-ia", chatter=1.5, prompt_syslog=0.8, stalls=1.0, stall_max=3.0,
                     cmd_delay=1.5, seed=101),
     "storm-2": dict(state="off", chatter=1.5, prompt_syslog=0.8, stalls=1.0, stall_max=3.0,
-                    cmd_delay=1.5, seed=202),
+                    cmd_delay=1.5, seed=202, member=2),
     "storm-3": dict(state="loader", chatter=1.5, prompt_syslog=0.8, stalls=1.0, stall_max=3.0,
                     cmd_delay=1.5, seed=303),
 }
@@ -50,6 +50,12 @@ def check_converted(tc: unittest.TestCase, s: simrun.Session, conv) -> None:
         tc.assertIn(b"cdModelSeg", sim.files[f"{IMAGE_DIR}/html/{rel}"], rel)
     tc.assertNotIn("vlan.dat", sim.files)
     tc.assertEqual(conv.report.problems, [])
+    health = dict(conv.report.sections).get("Switch", [])
+    for want in ("PoE budget 740.0 W", "Ports: 48 x 1G, 2 x 10G", "POST: 4 passed, 0 failed"):
+        tc.assertTrue(any(l.startswith(want) for l in health), f"health check missing {want!r}: {health}")
+    # the image is checked on the switch both where the boot loader put it and where it's installed
+    for path in (f"flash:{IMAGE_DIR}.bin", f"flash:/{IMAGE_DIR}/{IMAGE_DIR}.bin"):
+        tc.assertTrue(any(c.endswith(f"verify /md5 {path}") for c in sim.commands), f"no MD5 check of {path}")
     # a correct end state isn't enough: the run must not have needed extra trips to the switch
     tc.assertLessEqual(sum(b.startswith("power-on") for b in sim.boots), 1,
                        f"asked for more than one power cycle: {sim.boots}")

@@ -53,7 +53,7 @@ class FakeSwitch:
     def __init__(self, tftp_root: str, *, state: str = "ios-ia", baud: int = 9600, seed: int = 1,
                  chatter: float = 0.0, prompt_syslog: float = 0.0, pnp_delay: float = 3.0,
                  enable_secret: str | None = None, scale: float = 1.0,
-                 stalls: float = 0.0, stall_max: float = 2.0, cmd_delay: float = 0.0):
+                 stalls: float = 0.0, stall_max: float = 2.0, cmd_delay: float = 0.0, member: int = 1):
         """state: 'ios-ia' (old firmware at Switch>), 'off', 'loader'.
         chatter: random syslog messages per second while logging console is on.
         prompt_syslog: probability that a syslog message follows a prompt within 0.05-0.4 s.
@@ -61,7 +61,9 @@ class FakeSwitch:
         stalls: latency spikes per second of output: the output stops for 0.2..stall_max s
         (anywhere: mid-line, mid-prompt, between an echo and the output).
         cmd_delay: commands start after a random 0..cmd_delay s (busy CPU); one in ten
-        takes up to 3x as long."""
+        takes up to 3x as long.
+        member: stack member number. A former Instant Access card can keep the number it had
+        in the fabric (switch 2: ports Gi2/0/x, PSUs 2A/2B, PoE module 2)."""
         self.tftp_root = tftp_root
         self.upload_dir: str | None = None         # set by the test's fake TFTP receiver
         self.rng = random.Random(seed)
@@ -72,6 +74,7 @@ class FakeSwitch:
         self.scale = scale
         self.stalls, self.stall_max, self.cmd_delay = stalls, stall_max, cmd_delay
         self.stall_log: list[float] = []
+        self.member = member
         self.commands: list[str] = []
         self.problems: list[str] = []
         self.boots: list[str] = []
@@ -797,19 +800,20 @@ class FakeSwitch:
             return ("FAN PS-1 is OK\nFAN PS-2 is NOT PRESENT\nSYSTEM TEMPERATURE is OK\n"
                     "SW  PID                 Serial#     Status           Sys Pwr  PoE Pwr  Watts\n"
                     "--  ------------------  ----------  ---------------  -------  -------  -----\n"
-                    " 1A  PWR-C2-1025WAC      DCB0000T3ST  OK              Good     Good     1025\n"
-                    " 1B  Not Present\n")
+                    f" {self.member}A  PWR-C2-1025WAC      DCB0000T3ST  OK              Good     Good     250/775\n"
+                    f" {self.member}B  PWR-C2-1025WAC      DCB0000T3SU  No Input Power  Bad      Bad      250/775\n")
         if what == "power inline":
             return ("Module   Available     Used     Remaining\n          (Watts)     (Watts)    (Watts)\n"
-                    "------   ---------   --------   ---------\n1           740.0        0.0       740.0\n")
+                    f"------   ---------   --------   ---------\n{self.member}           740.0       15.4       724.6\n")
         if what == "interfaces status":
-            rows = [f"Gi1/0/{i:<3d}                     notconnect   1            auto   auto 10/100/1000BaseTX"
+            n = self.member
+            rows = [f"Gi{n}/0/{i:<3d}                     notconnect   1            auto   auto 10/100/1000BaseTX"
                     for i in range(1, 49)]
-            rows += [f"Te1/0/{i:<3d}                     notconnect   1            full    10G Not Present"
+            rows += [f"Te{n}/0/{i:<3d}                     notconnect   1            full    10G Not Present"
                      for i in range(1, 3)]
             return "Port      Name               Status       Vlan       Duplex  Speed Type\n" + "\n".join(rows) + "\n"
         if what == "inventory":
-            return (f'NAME: "1", DESCR: "C6800IA-48FPDR"\nPID: C6800IA-48FPDR    , VID: V03  , SN: {SERIAL}\n\n')
+            return (f'NAME: "{self.member}", DESCR: "C6800IA-48FPDR"\nPID: C6800IA-48FPDR    , VID: V03  , SN: {SERIAL}\n\n')
         if what == "license":
             return "Index 1 Feature: iplite\n\tPeriod left: 0  minute  0  second\n"
         self.invalid("show " + what)

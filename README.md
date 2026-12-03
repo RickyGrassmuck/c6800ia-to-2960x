@@ -7,9 +7,15 @@ The C6800IA-48FPD/48FPDR/48TD and similar models are 2960-X hardware. Out of the
 "Instant Access" firmware, which only works as a remote line card of a Catalyst 6500/6800 parent.
 After loading regular 2960-X IOS they work as independent managed switches: 48 x 1G PoE+, 2 x 10G SFP+, FlexStack-Plus.
 
-> **Status:** v0.2. Written from a complete, logged manual conversion of a C6800IA-48FPDR.
-> The script itself has **not yet been run end-to-end on hardware**. Read the console output as it runs,
-> and report anything that doesn't match.
+![A full conversion of a C6800IA-48FPDR, sped up](docs/demo.gif)
+
+*A real conversion (about an hour), sped up to 80 seconds. Long switch output and waits are shortened,
+and serial numbers and MAC addresses are replaced. Made with [`tools/make_demo.py`](tools/make_demo.py)
+and [agg](https://github.com/asciinema/agg) from the session's logs.*
+
+> **Status:** v0.2. Converted a C6800IA-48FPDR end to end on real hardware, including the web UI patch,
+> backup, health checks, port/PoE/VLAN tests and the reset. Read the console output as it runs, and report
+> anything that doesn't match.
 
 ## What the script does
 

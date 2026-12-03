@@ -541,7 +541,9 @@ class Converter:
             self.ui.warn(f"Running {v.version}, but the firmware file is {self.firmware.version}.")
             if not self.firmware.tar_path:
                 self.report.problems.append(f"Running {v.version}, firmware file is {self.firmware.version}")
-        if v.image.startswith("flash") and os.path.basename(v.image) == self.firmware.bin_name:
+        # "flash:c2960x-...bin" (copied by the boot loader) or "flash:/<dir>/c2960x-...bin"
+        file_name = v.image.split(":", 1)[-1].rsplit("/", 1)[-1]
+        if v.image.startswith("flash") and file_name == self.firmware.bin_name:
             md5 = self.sw.verify_md5(v.image, heartbeat=heartbeat(self.ui, "verifying MD5 on the switch", every=30))
             if md5 == self.firmware.bin_md5:
                 self.ui.ok(f"MD5 of {v.image} on the switch matches ({md5}).")
@@ -748,7 +750,8 @@ class Converter:
 
         poe = sw.ios("show power inline", check=False).output
         rep.raw.append(("show power inline", poe))
-        m = re.search(r"(?m)^\s*1\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*$", poe)
+        # the module column is the stack member number: a former Instant Access card can be 2 or more
+        m = re.search(r"(?m)^\s*\d+\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*$", poe)
         if m:
             lines.append(f"PoE budget {m.group(1)} W (used {m.group(2)} W)")
 
