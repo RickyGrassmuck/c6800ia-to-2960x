@@ -239,6 +239,31 @@ inside the firmware tar, so the repository holds only the patch rules, never Cis
 See [`docs/MANUAL.md`](docs/MANUAL.md) for the same procedure by hand, and [`docs/NOTES.md`](docs/NOTES.md)
 for the observed console behaviour the script is built on.
 
+## Tests
+
+`tests/` runs the script's console and conversion code against a simulated switch on a pseudo-terminal
+(`tests/fakeswitch.py`). It needs no root, serial adapter or network. The simulator copies behaviour seen on a
+real switch's console:
+- syslog messages landing after prompts, inside echoed commands and in front of prompts;
+- erased `--More--` pagers and scrolled long lines;
+- the boot-loader upgrade restart and the PnP delay before the setup dialog;
+- Enter presses kept for the dialog;
+- optional latency spikes: output stalls of up to a few seconds and slow commands.
+
+It uses fake firmware and serial numbers.
+
+```bash
+python3 tests/run_all.py                           # everything, scenarios in parallel, ~5 min
+python3 tests/run_all.py --only console            # console handling only, ~1.5 min
+python3 tests/test_scenarios.py storm-1 /tmp/sim   # one scenario, keeping its console.log / script.log
+```
+
+GitHub Actions (`.github/workflows/tests.yml`) runs:
+- **pushes to `main` and every pull request:** the console tests, plus a compile/import check on Python 3.8;
+- **pull requests to `main`, and manual runs from the Actions tab:** the whole-conversion scenarios.
+
+Changes that touch only docs don't start a run.
+
 ## Disclaimer
 
 Not affiliated with or endorsed by Cisco. Use at your own risk: interrupting a boot loader or microcode
