@@ -1,0 +1,35 @@
+{
+  "id": "c6800ia-model-name",
+  "summary": "Fix the blank page after login on C6800IA model names",
+  "description": [
+    "The Device Manager works out the port count and PoE type from the model name with",
+    "name.split('-')[2], which assumes names like WS-C2960X-48FPD-L. On a C6800IA the model is",
+    "C6800IA-48FPDR (two parts), so the page crashes (TypeError ... split(...)[2] is undefined)",
+    "and stays blank. This adds cdModelSeg(), which falls back to the first part starting with",
+    "two digits, and makes every model-name split use it."
+  ],
+  "tested_versions": ["15.2(7)E14"],
+  "marker": "cdModelSeg",
+  "replace": [
+    {
+      "files": "*.js",
+      "pattern": "(versionInfo\\.ShowVersion\\.name|modelNumber)\\.split\\('-'\\)\\[([0-9])\\]",
+      "replacement": "cdModelSeg(\\1, \\2)"
+    }
+  ],
+  "prepend": [
+    {
+      "file": "cdModelSeg.js",
+      "to": "utils/services/commonServices.js",
+      "if_missing": "each-changed-file"
+    }
+  ],
+  "expected_files": {
+    "15.2(7)E14": [
+      "day0/wizard/StepCtrls/step2Ctrl.js",
+      "features/common/stackConf/switchService.js",
+      "features/portsMonitor/portsMonitorController.js",
+      "utils/services/commonServices.js"
+    ]
+  }
+}

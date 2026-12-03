@@ -29,7 +29,7 @@ sudo install -m 0644 c2960x-universalk9-mz.152-7.E14/c2960x-universalk9-mz.152-7
 IF=enx00e04c680001          # your adapter: see `ip link`
 sudo nmcli con add type ethernet ifname $IF con-name c6800-convert \
      ipv4.method manual ipv4.addresses 10.10.10.1/24 ipv4.never-default yes \
-     ipv6.method disabled connection.autoconnect-priority 100 connection.zone trusted
+     ipv6.method disabled connection.autoconnect-priority 100
 sudo nmcli con up c6800-convert ifname $IF     # "no carrier" is fine while the switch is off
 
 sudo dnsmasq --no-daemon --conf-file=/dev/null --port=0 --interface=$IF --bind-dynamic \
@@ -38,6 +38,8 @@ sudo dnsmasq --no-daemon --conf-file=/dev/null --port=0 --interface=$IF --bind-d
 
 Some things to watch for:
 
+- If firewalld or ufw is active, allow the link while you work: `sudo firewall-cmd --zone=trusted
+  --change-interface=$IF`, or `sudo ufw allow in on $IF`. Undo it afterwards.
 - If another NetworkManager profile also matches the adapter, it can take the adapter when the link comes
   up. Check `ip addr show $IF`, and run `nmcli con up c6800-convert ifname $IF` again if needed.
 - `--bind-dynamic` lets dnsmasq start before the adapter has an address.
@@ -155,7 +157,8 @@ To fix it:
 
 In E14 that touches `utils/services/commonServices.js`, `features/common/stackConf/switchService.js`,
 `features/portsMonitor/portsMonitorController.js` and `day0/wizard/StepCtrls/step2Ctrl.js`.
-`c6800conv/firmware.py` generates the patched files from the tar.
+`c6800-convert` builds the patched files from the tar using the rules in
+`c6800conv/webui_patches/c6800ia-model-name/`. That patch is tested on 15.2(7)E14 only.
 
 Copy them back without prompts:
 
@@ -208,3 +211,18 @@ Switch# reload                              (Save? no; [confirm] -> Enter)
 `vlan.dat` holds the VLANs, which aren't part of startup-config.
 
 Remove the PC setup afterwards with `sudo nmcli con delete c6800-convert`. Stop dnsmasq with Ctrl-C.
+
+## 9. Going back to Instant Access
+
+To undo the conversion, restore from the backup made in step 5 (`c6800-convert --restore` does all of this):
+
+```text
+Switch# mkdir flash:c6800ia-universalk9-mz.152-4t.E1
+Switch# archive tar /xtract tftp://10.10.10.1/c6800ia-universalk9-mz.152-4t.E1.tar flash:/c6800ia-universalk9-mz.152-4t.E1/
+Switch# verify /md5 flash:/c6800ia-universalk9-mz.152-4t.E1/c6800ia-universalk9-mz.152-4t.E1.bin
+Switch(config)# boot system flash:/c6800ia-universalk9-mz.152-4t.E1/c6800ia-universalk9-mz.152-4t.E1.bin
+Switch# write erase
+Switch# reload
+```
+
+The upgraded boot loader (15.2(7r)E) stays. The Instant Access image boots with it.

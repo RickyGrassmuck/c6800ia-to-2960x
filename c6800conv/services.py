@@ -1,14 +1,16 @@
 """TFTP/DHCP for the switch link.
 
-* dnsmasq (run in the foreground with its own settings only, `--conf-file=/dev/null`)
-  serves files read-only over TFTP and hands out DHCP addresses to test devices plugged
+* dnsmasq (run in the foreground with its own settings only, `--conf-file=/dev/null`,
+  dropping to the invoking user after start-up) serves files read-only over TFTP and hands out DHCP addresses to test devices plugged
   into the switch. `--bind-dynamic` lets it start before the link has an address.
 * tftp_receive.py (upload-only TFTP) is swapped in briefly to back up the old firmware,
   because dnsmasq can't receive files. Both use UDP port 69, so never at the same time.
 """
 from __future__ import annotations
 
+import grp
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -20,7 +22,6 @@ from .system import popen, run, which
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIDFILE = "/run/c6800-convert-dnsmasq.pid"
-LEASEFILE = "/run/c6800-convert-dnsmasq.leases"
 
 
 class _Proc:
@@ -82,14 +83,20 @@ class Dnsmasq(_Proc):
         if not exe:
             raise RuntimeError("dnsmasq is not installed (Fedora: sudo dnf install dnsmasq; "
                                "Debian/Ubuntu: sudo apt install dnsmasq-base)")
+        # Drop to the invoking user after binding the ports, so it can read the TFTP root in the
+        # session folder (home directories usually aren't readable by the 'dnsmasq' user).
         cmd = [exe, "--no-daemon", "--conf-file=/dev/null", "--port=0",
+               f"--user={pwd.getpwuid(os.getuid()).pw_name}", f"--group={grp.getgrgid(os.getgid()).gr_name}",
                f"--interface={self.net.iface}", "--bind-dynamic", f"--pid-file={PIDFILE}",
                "--log-facility=-", "--enable-tftp", f"--tftp-root={self.tftp_root}"]
         if self.dhcp and self.net.dhcp_range:
             lo, hi = self.net.dhcp_range
+            # created by us (owned by the user) so dnsmasq can still rewrite it after dropping root
+            leasefile = os.path.join(os.path.dirname(os.path.abspath(self.logpath)), "dnsmasq.leases")
+            open(leasefile, "a").close()
             cmd += [f"--dhcp-range={lo},{hi},{self.net.netmask},1h",
                     "--dhcp-option=3", "--dhcp-option=6",            # no gateway, no DNS
-                    f"--dhcp-leasefile={LEASEFILE}"]
+                    f"--dhcp-leasefile={leasefile}"]
         self._start(cmd)
         time.sleep(1.5)
         if not self.running():
@@ -159,20 +166,38 @@ class Receiver(_Proc):
 
 
 def stage_tftp_root(ui, root: str, files: dict[str, str]) -> None:
-    """Copy files into the TFTP root (as root, world-readable so dnsmasq can serve them
-    after dropping privileges). files: {relative path in root: local source}."""
-    run(["install", "-d", "-m", "0755", root], sudo=True)
+    """Put files into the TFTP root. files: {path relative to the root: local source}.
+
+    dnsmasq runs as the invoking user (see Dnsmasq.start), so a folder the user owns works;
+    the default is <workdir>/tftp. Files are hard-linked when possible, else copied. A root
+    the user can't write (e.g. /var/lib/tftpboot/...) is filled with sudo instead."""
+    try:
+        os.makedirs(root, exist_ok=True)
+        writable = os.access(root, os.W_OK)
+    except PermissionError:
+        writable = False
     for rel, src in files.items():
         dst = os.path.join(root, rel)
         if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src) and _same(src, dst):
             continue
-        run(["install", "-D", "-m", "0644", src, dst], sudo=True)
-    if which("restorecon"):
-        run(["restorecon", "-R", root], sudo=True, check=False)   # SELinux label for tftp files
+        if writable:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.lexists(dst):
+                os.remove(dst)
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copyfile(src, dst)
+        else:
+            run(["install", "-D", "-m", "0644", src, dst], sudo=True)
+    if not writable and which("restorecon"):
+        run(["restorecon", "-R", root], sudo=True, check=False)   # SELinux label in system tftp dirs
     ui.ok(f"TFTP root {root}: {', '.join(sorted(files))}")
 
 
 def _same(a: str, b: str) -> bool:
+    if os.path.samefile(a, b):
+        return True
     with open(a, "rb") as fa, open(b, "rb") as fb:
         while True:
             x, y = fa.read(1 << 20), fb.read(1 << 20)
@@ -182,9 +207,13 @@ def _same(a: str, b: str) -> bool:
                 return True
 
 
-def remove_tftp_root(root: str) -> None:
-    if os.path.isdir(root) and os.path.basename(root.rstrip("/")) == "c6800-convert":
-        run(["rm", "-rf", "--", root], sudo=True, check=False)
+def remove_tftp_root(root: str) -> bool:
+    """Delete a TFTP root the script created inside a session folder (never anything else)."""
+    if os.path.isdir(root) and os.path.basename(root.rstrip("/")) == "tftp" and \
+            os.path.isfile(os.path.join(os.path.dirname(root.rstrip("/")), "script.log")):
+        shutil.rmtree(root, ignore_errors=True)
+        return True
+    return False
 
 
 def port_conflicts() -> list[str]:
