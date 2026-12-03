@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import ipaddress
 import os
 import sys
 import time
@@ -13,7 +14,7 @@ from . import firmware as fwmod
 from . import hostnet, services, system, webui
 from .console import Console, ConsoleError, PortBusy
 from .procedure import ConversionError, Converter, Options
-from .switch import SwitchError
+from .switch import SwitchError, cli_name
 from .ui import UI, Abort
 
 LEGACY_TFTP_ROOT = "/var/lib/tftpboot/c6800-convert"   # used by v0.1
@@ -56,6 +57,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     g.add_argument("--iface", metavar="NIC", help="Ethernet interface cabled to the switch's MGMT port")
     g.add_argument("--allow-internet-iface", action="store_true",
                    help="allow using the interface that carries this PC's default route (it gets reconfigured)")
+    g.add_argument("--allow-connected-iface", action="store_true",
+                   help="allow an interface that looks connected to a real network (it got an address by DHCP); "
+                        "the script runs a DHCP server on it")
     g.add_argument("--subnet", help="private /24 for the PC<->switch link (default: first free of "
                                     + ", ".join(hostnet.DEFAULT_SUBNETS) + ")")
     g.add_argument("--open-firewall", action="store_true",
@@ -209,6 +213,11 @@ class Session:
         inner = fwmod.inner_bin_md5(path)
         if not inner:
             raise Abort(f"{path} has no .bin inside")
+        try:                               # names typed onto the switch later: check them now
+            cli_name(name, "backup file name")
+            cli_name(inner[0], "image name inside the backup")
+        except SwitchError as e:
+            raise Abort(str(e))
         ui.ok(f"Backup: {path} ({inner[0]}, {inner[2]} bytes, MD5 {inner[1]})")
         return path
 
@@ -274,6 +283,34 @@ class Session:
         ui.ok(f"Interface: {nic.name} ({'USB' if nic.usb else 'built-in'}, {nic.driver})")
         return nic
 
+    def check_iface_in_use(self, nic: hostnet.Nic, subnet) -> None:
+        """Refuse (or ask) when the chosen interface looks plugged into a real network: the
+        script would run a DHCP server there and change this PC's address on it."""
+        ui, a = self.ui, self.a
+        foreign = [x for x in nic.addrs if ipaddress.ip_interface(x).ip not in subnet]
+        if not (nic.carrier and foreign):
+            return
+        dhcp_note = "" if a.no_dhcp else " and run a DHCP server on it (handing out addresses to every device there)"
+        dhcp = [x for x in nic.dhcp_addrs if x in foreign]
+        if dhcp:
+            ui.warn(f"{nic.name} has a link and got {', '.join(dhcp)} from a DHCP server, so it looks plugged into "
+                    f"a real network rather than straight into the switch. The script would change this PC's "
+                    f"address on it{dhcp_note}.")
+            if a.allow_connected_iface:
+                ui.info("--allow-connected-iface given; continuing.")
+                return
+            if not ui.interactive:
+                raise Abort(f"{nic.name} looks connected to a network; cable it only to the switch's MGMT port, "
+                            f"or pass --allow-connected-iface if you're sure")
+            if not ui.yes_no(f"Is {nic.name} cabled ONLY to the switch's MGMT port?", False):
+                raise Abort("pick an interface that's cabled straight to the switch")
+            return
+        ui.warn(f"{nic.name} has a link and the address(es) {', '.join(foreign)} (probably from another "
+                f"NetworkManager profile). Make sure its cable goes only to the switch's MGMT port: the script "
+                f"will change this PC's address on it{dhcp_note}.")
+        if ui.interactive and not a.allow_connected_iface and not ui.yes_no("Continue?", True):
+            raise Abort("stopped")
+
     def check_firewall(self, net: hostnet.HostNetwork) -> list[str]:
         """Detect firewalld/ufw. Never changes anything here; returns plan lines."""
         ui, a = self.ui, self.a
@@ -327,6 +364,7 @@ class Session:
         subnet, notes = hostnet.pick_subnet(a.subnet, nic.name)
         for n in notes:
             ui.info(n)
+        self.check_iface_in_use(nic, subnet)
         self.net = net = hostnet.HostNetwork(ui, nic.name, subnet)
         fw_lines = self.check_firewall(net)
         conflicts = services.port_conflicts()
@@ -446,7 +484,7 @@ class Session:
                 self.net.teardown(remove=not keep)
             except Exception as e:      # cleanup must not hide the real result
                 ui.warn(f"Cleanup problem: {e}")
-        if self.host_changed and services.remove_tftp_root(self.tftp_root):
+        if self.host_changed and services.remove_tftp_root(self.tftp_root, self.workdir):
             ui.ok(f"Removed the TFTP copies in {self.tftp_root}.")
         self.sudo.stop()
         if self.conv:

@@ -13,6 +13,7 @@ import re
 import secrets
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -22,12 +23,19 @@ from .console import IOS_PROMPT, LOADER_PROMPT, Console, ConsoleTimeout, Stream,
 from .hostnet import HostNetwork
 from .hostnet import ping as host_ping
 from .services import Dnsmasq, Receiver
-from .switch import Switch, SwitchError, Version, port_short, wake
+from .switch import Switch, SwitchError, Version, cli_name, port_short, wake
 from .ui import UI, Abort, fmt_duration
 
 
 class ConversionError(Exception):
     pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Turn redirects into HTTPError so the caller decides whether to follow them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 @dataclass
@@ -516,7 +524,8 @@ class Converter:
 
     def old_firmware(self) -> None:
         entries, _ = self.sw.dir_flash()
-        ia_dirs = sorted(n for n, e in entries.items() if e.is_dir and n.lower().startswith("c6800ia-"))
+        ia_dirs = sorted(cli_name(n, "flash folder") for n, e in entries.items()
+                         if e.is_dir and n.lower().startswith("c6800ia-"))
         if not ia_dirs and "fex-vlan.dat" not in entries:
             return
         self.ui.step("Old Instant Access firmware")
@@ -548,7 +557,7 @@ class Converter:
         rec = Receiver(self.ui, self.net, dest, os.path.join(self.workdir, "tftp-receive.log"))
         saved = None
         try:
-            rec.start()
+            rec.start(name, peer=self.net.sw_ip)
             t0 = time.time()
             r = self.sw.ios(f"archive tar /create tftp://{self.net.pc_ip}/{name} flash:{d}/", timeout=1800,
                             check=False, heartbeat=heartbeat(self.ui, "uploading the old firmware", every=60))
@@ -761,12 +770,24 @@ class Converter:
         self.enable_secret = pw
         auth = "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode()
 
-        def get(path: str) -> tuple[int, str]:
-            req = urllib.request.Request(f"http://{sw_ip}{path}", headers={"Authorization": auth})
+        # urllib would follow redirects to any host and resend the Authorization header there.
+        # Follow them ourselves, and only to the switch itself.
+        opener = urllib.request.build_opener(_NoRedirect)
+
+        def get(path: str, hops: int = 3) -> tuple[int, str]:
+            url = f"http://{sw_ip}{path}"
+            req = urllib.request.Request(url, headers={"Authorization": auth})
             try:
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with opener.open(req, timeout=30) as r:
                     return r.status, r.read(400000).decode("latin-1")
             except urllib.error.HTTPError as e:
+                loc = e.headers.get("Location") if e.code in (301, 302, 303, 307, 308) else None
+                if loc and hops > 0:
+                    target = urllib.parse.urlsplit(urllib.parse.urljoin(url, loc))
+                    if target.scheme == "http" and target.hostname == sw_ip and target.port in (None, 80):
+                        return get(urllib.parse.urlunsplit(("", "", target.path or "/", target.query, "")),
+                                   hops - 1)
+                    self.ui.warn(f"The switch redirected to {loc}; not following it (it isn't the switch).")
                 return e.code, ""
             except OSError as e:
                 return 0, str(e)
@@ -932,8 +953,13 @@ class Converter:
         if not inner:
             raise ConversionError(f"{backup} contains no .bin image")
         member, md5, size = inner
-        image = os.path.basename(member)
+        # these names come from the backup file and are typed onto the switch: check them first
+        name = cli_name(name, "backup file name")
+        image = cli_name(os.path.basename(member), "image name inside the backup")
+        if member != image:
+            raise ConversionError(f"{backup}: expected the image at the top of the tar, found {member!r}")
         d = image[:-len(".bin")]          # flash directory = image name (the tar's own name may differ)
+        cli_name(d, "image folder name")
         meta = {}
         if os.path.isfile(backup + ".json"):
             with open(backup + ".json") as f:

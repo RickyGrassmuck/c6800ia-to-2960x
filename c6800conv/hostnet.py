@@ -31,6 +31,7 @@ class Nic:
     addrs: list[str]
     default_route: bool
     nm_state: str          # "", "unmanaged", "connected (<profile>)", ...
+    dhcp_addrs: list[str]  # addresses handed out by a DHCP server (a sign of a real network)
 
     def describe(self) -> str:
         kind = "USB adapter" if self.usb else "built-in"
@@ -91,10 +92,12 @@ def list_nics() -> list[Nic]:
         devpath = os.path.realpath(f"{p}/device")
         driver = os.path.basename(os.path.realpath(f"{p}/device/driver")) if os.path.exists(f"{p}/device/driver") else ""
         carrier = _read(f"{p}/carrier")
-        addrs = [f"{a['local']}/{a['prefixlen']}" for a in addr_info.get(name, {}).get("addr_info", [])]
+        infos = addr_info.get(name, {}).get("addr_info", [])
+        addrs = [f"{a['local']}/{a['prefixlen']}" for a in infos]
+        dhcp = [f"{a['local']}/{a['prefixlen']}" for a in infos if a.get("dynamic")]
         nics.append(Nic(name=name, mac=_read(f"{p}/address") or "?", driver=driver, usb="/usb" in devpath,
                         carrier=None if carrier is None else carrier == "1", addrs=addrs,
-                        default_route=name in defaults, nm_state=nm_device_state(name)))
+                        default_route=name in defaults, nm_state=nm_device_state(name), dhcp_addrs=dhcp))
     return nics
 
 

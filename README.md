@@ -127,6 +127,7 @@ number), the script asks before going ahead.
 | `--console DEV` | Serial console device (asked or auto-detected otherwise) |
 | `--iface NIC` | Ethernet interface cabled to MGMT |
 | `--allow-internet-iface` | Allow the interface that carries the default route |
+| `--allow-connected-iface` | Allow an interface that looks connected to a real network (it has a link and an address from a DHCP server). Without it, the script asks, or refuses with `-y`, because it would run a DHCP server there. |
 | `--subnet CIDR` | Link subnet. Default: first free of `10.10.10.0/24`, `10.254.254.0/24`, `172.31.254.0/24`, `192.168.254.0/24`. The PC gets `.1` and the switch `.2`. |
 | `--open-firewall` | Allow all traffic on the switch-link interface in firewalld or ufw during the run, and undo it afterwards. Without it, the firewall is never changed. |
 | `--tftp-root DIR` | Folder to serve files from. Default `<workdir>/tftp`. |

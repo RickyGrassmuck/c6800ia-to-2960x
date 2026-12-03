@@ -69,12 +69,30 @@ class _Proc:
         try:
             proc.wait(5)
         except subprocess.TimeoutExpired:
-            if pid_hint:
+            # Fallback for a command that ignored the relayed SIGTERM. Only kill a PID that is
+            # really ours (a child of our sudo process): a stale PID file could name anything.
+            if pid_hint and _descends_from(pid_hint, proc.pid):
                 run(["kill", str(pid_hint)], sudo=True, check=False)
             try:
                 proc.wait(5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+def _descends_from(pid: int, ancestor: int, depth: int = 6) -> bool:
+    """True if `pid` is `ancestor` or one of its descendants (checked via /proc)."""
+    for _ in range(depth):
+        if pid == ancestor:
+            return True
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                stat = f.read()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])    # field 4: parent PID
+        except (OSError, ValueError, IndexError):
+            return False
+        if pid <= 1:
+            return False
+    return False
 
 
 class Dnsmasq(_Proc):
@@ -114,7 +132,8 @@ class Dnsmasq(_Proc):
     def stop(self, pid_hint: int | None = None) -> None:
         pid = pid_hint
         try:
-            pid = int(open(PIDFILE).read().strip())
+            with open(PIDFILE) as f:
+                pid = int(f.read().strip())
         except (OSError, ValueError):
             pass
         super().stop(pid)
@@ -137,10 +156,22 @@ class Receiver(_Proc):
         self.ui, self.net, self.dest = ui, net, dest
         self.pid: int | None = None
 
-    def start(self) -> None:
+    def start(self, name: str, peer: str, max_bytes: int = 128 * 1024 * 1024) -> None:
+        """Accept exactly `name` from `peer` (the switch). The server drops root to this
+        user right after binding port 69, and exits after one complete upload."""
         os.makedirs(self.dest, exist_ok=True)
+        uid, gid = os.getuid(), os.getgid()
+        if uid == 0:
+            # script itself runs as root: hand the upload to the sudo caller, else to 'nobody'
+            if os.environ.get("SUDO_UID", "").isdigit() and os.environ.get("SUDO_GID", "").isdigit():
+                uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+            else:
+                nobody = pwd.getpwnam("nobody")
+                uid, gid = nobody.pw_uid, nobody.pw_gid
+            os.chown(self.dest, uid, gid)
         self._start([sys.executable, "-I", os.path.join(HERE, "tftp_receive.py"),
-                     self.net.pc_ip, self.dest, str(os.getuid()), str(os.getgid())])
+                     self.net.pc_ip, self.dest, "--name", name, "--peer", peer,
+                     "--uid", str(uid), "--gid", str(gid), "--max-bytes", str(max_bytes)])
         t0 = time.time()
         while time.time() - t0 < 5:
             for line in self.since(t0 - 1):
@@ -211,10 +242,12 @@ def _same(a: str, b: str) -> bool:
                 return True
 
 
-def remove_tftp_root(root: str) -> bool:
-    """Delete a TFTP root the script created inside a session folder (never anything else)."""
-    if os.path.isdir(root) and os.path.basename(root.rstrip("/")) == "tftp" and \
-            os.path.isfile(os.path.join(os.path.dirname(root.rstrip("/")), "script.log")):
+def remove_tftp_root(root: str, workdir: str) -> bool:
+    """Delete the TFTP folder only if it's the default one this script creates
+    (<workdir>/tftp). A folder given with --tftp-root is never deleted."""
+    default = os.path.join(workdir, "tftp")
+    if os.path.isdir(root) and not os.path.islink(root) and \
+            os.path.realpath(root) == os.path.realpath(default):
         shutil.rmtree(root, ignore_errors=True)
         return True
     return False

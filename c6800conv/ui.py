@@ -13,6 +13,10 @@ import time
 from typing import TextIO
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Switch output is mirrored to the terminal. Delete control characters (ESC, which starts
+# terminal escape sequences such as title or clipboard writes; other C0/C1 codes; DEL) but
+# keep backspace, tab and newline, which the switch uses for normal output and spinners.
+_UNSAFE_CTRL = {c: None for c in [*range(0x00, 0x08), *range(0x0b, 0x20), 0x7f, *range(0x80, 0xa0)]}
 
 
 class Abort(Exception):
@@ -68,7 +72,9 @@ class UI:
         """Mirror (already secret-masked) switch console output."""
         if not self.mirror_console or not text:
             return
-        text = text.replace("\r", "")
+        text = text.translate(_UNSAFE_CTRL)    # also drops \r
+        if not text:
+            return
         with self._lock:
             if self._holding:
                 self._held.append(text)
