@@ -7,6 +7,7 @@ picks up where it left off. Steps that are already done are detected and skipped
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import secrets
@@ -16,6 +17,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from . import firmware as fwmod
+from . import webui
 from .console import IOS_PROMPT, LOADER_PROMPT, ConsoleTimeout, Stream, run
 from .hostnet import ping as host_ping
 from .services import Receiver
@@ -77,9 +79,11 @@ def heartbeat(ui, label, notes=None, every: float = 60):
 
 
 class Converter:
-    def __init__(self, opts: Options, ui, con, net, dns, fw: fwmod.Firmware, workdir: str):
+    def __init__(self, opts: Options, ui, con, net, dns, fw: fwmod.Firmware | None, workdir: str,
+                 webui_ps: webui.PatchSet | None = None):
         self.o, self.ui, self.con, self.net, self.dns, self.fw = opts, ui, con, net, dns, fw
         self.workdir = workdir
+        self.webui_ps = webui_ps
         self.sw = Switch(con, ui)
         self.report = Report()
         self.critical: str | None = None     # set while powering off would be harmful
@@ -333,7 +337,7 @@ class Converter:
         return self.watch_boot(s)
 
     # ============================================================= booting
-    def watch_boot(self, s: Stream, timeout: float = 45 * 60) -> str:
+    def watch_boot(self, s: Stream, timeout: float = 45 * 60, expect_ia: bool = False) -> str:
         """Follow a boot until IOS says 'Press RETURN'. Returns 'ios-ret', 'ios-ia' (the old
         image started), or 'loader' (boot stopped at the switch: prompt)."""
         phase = {"label": "booting"}
@@ -379,6 +383,9 @@ class Converter:
                 soft, ver = m.group(1), m.group(3)
                 if soft.upper().startswith("C6800IA"):
                     self.critical = None
+                    if expect_ia:
+                        self.ui.ok(f"The Instant Access image ({ver}) is starting.")
+                        return "ios-ia"
                     self.ui.warn(f"The OLD Instant Access image ({ver}) is starting, so the boot loader didn't "
                                  f"keep the BOOT setting. Nothing is wrong; it's safe to unplug the power now.")
                     return "ios-ia"
@@ -554,11 +561,15 @@ class Converter:
             self.ui.warn(f"Backup MD5 {md5} doesn't match the switch's {on_switch}.")
             return False
         self.backups.append(path)
+        v = self.version
+        with open(path + ".json", "w") as f:       # lets --restore check it's the same switch
+            json.dump({"directory": d, "image": os.path.basename(member), "md5": md5, "size": size,
+                       "switch_model": v.model if v else "", "switch_serial": v.serial if v else "",
+                       "created": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=2)
         self.ui.ok(f"Backup verified: {path} ({member}, {size} bytes, MD5 {md5}).")
         self.report.add("Original firmware backup", [
             f"{path}", f"{member}: {size} bytes, MD5 {md5} (matches the switch)",
-            f"Restore: copy the tar to a TFTP server, then on the switch: "
-            f"archive tar /xtract tftp://<pc>/{name} flash:{d}/ and boot system flash:{d}/{os.path.basename(member)}"])
+            f"Restore with: c6800-convert --restore {path}"])
         return True
 
     # ============================================== image directory / web UI
@@ -621,38 +632,26 @@ class Converter:
         self.session_setup()
 
     def patch_webui(self) -> None:
-        fw = self.fw
-        if not (self.o.webui and fw.patches):
+        fw, ps = self.fw, self.webui_ps
+        if not (self.o.webui and ps and ps.files):
             return
         sub, _ = self.sw.dir_flash(f"flash:/{fw.image_dir}/")
         if "html" not in sub:
             return
-        self.ui.step("Patching the web Device Manager for the C6800IA model name")
-        todo = []
-        for rel in sorted(fw.patches):
-            dst = f"flash:/{fw.image_dir}/html/{rel}"
-            if self.sw.file_contains(dst, "cdModelSeg"):
-                self.ui.ok(f"{rel}: already patched")
-            else:
-                todo.append((rel, dst))
-        if todo:
-            self.net.ensure_ip(60)
-            self.sw.config(["file prompt quiet"])
-            try:
-                for rel, dst in todo:
-                    r = self.sw.ios(f"copy tftp://{self.net.pc_ip}/webui-patch/{rel} {dst}", timeout=180, check=False,
-                                    answers=[(r"Destination filename \[[^\]]*\]\? ?$", ""), (r"\[confirm\] ?$", "")])
-                    if "bytes copied" not in r.output:
-                        raise ConversionError(f"copying the web UI patch {rel} failed:\n{r.output.strip()[-400:]}")
-            finally:
-                self.sw.config(["file prompt alert"], check=False)
-        bad = [rel for rel in fw.patches if not self.sw.file_contains(f"flash:/{fw.image_dir}/html/{rel}", "cdModelSeg")]
-        if bad:
-            raise ConversionError(f"web UI patch missing after copy: {', '.join(bad)}")
-        self.ui.ok(f"Web UI patched ({len(fw.patches)} files). No reload needed.")
-        self.report.add("Web Device Manager", [
-            f"Installed from {fw.tar_name}",
-            f"Patched for the C6800IA model name (blank page after login otherwise): {', '.join(sorted(fw.patches))}"])
+        self.ui.step("Patching the web Device Manager")
+        running = self.version.version if self.version else ""
+        if running != fw.version:
+            # the patched files were made from the firmware tar; never put them on other releases
+            self.ui.warn(f"The switch runs {running}, but the web UI patch was built for {fw.version}; skipping it.")
+            self.report.problems.append(f"web UI patch skipped: switch runs {running}, patch built for {fw.version}")
+            return
+        self.net.ensure_ip(60)
+        try:
+            lines = webui.deploy(self.sw, self.ui, self.net.pc_ip, fw.image_dir, ps)
+        except webui.WebUIPatchError as e:
+            raise ConversionError(str(e))
+        self.ui.ok(f"Web UI patched ({len(ps.files)} files). No reload needed.")
+        self.report.add("Web Device Manager", [f"Installed from {fw.tar_name}"] + lines)
 
     def delete_loose_bin(self) -> None:
         fw = self.fw
@@ -912,3 +911,148 @@ class Converter:
                            "configuration. Ready for use or sale.")
             else:
                 self.report.problems.append(f"final boot ended in state {state}")
+
+    # ============================================================= restore
+    def restore(self, backup: str) -> None:
+        """Put the original Instant Access firmware back from a backup made by this script
+        (`archive tar /create` of the old image directory), and boot it."""
+        name = os.path.basename(backup)
+        inner = fwmod.inner_bin_md5(backup)
+        if not inner:
+            raise ConversionError(f"{backup} contains no .bin image")
+        member, md5, size = inner
+        image = os.path.basename(member)
+        d = image[:-len(".bin")]          # flash directory = image name (the tar's own name may differ)
+        meta = {}
+        if os.path.isfile(backup + ".json"):
+            with open(backup + ".json") as f:
+                meta = json.load(f)
+
+        state = self.detect()
+        for _ in range(8):
+            if state == "ios-2960x":
+                break
+            if state == "ios-ia":
+                self.ui.ok("The switch is already running the Instant Access software; nothing to restore.")
+                return
+            if state == "loader":
+                s = Stream(self.con)
+                self.con.send("boot\r")
+                state = self.watch_boot(s, expect_ia=True)
+            elif state == "booting":
+                state = self.watch_boot(Stream(self.con, start=max(0, self.con.mark() - 4000)), expect_ia=True)
+            elif state == "ios-ret":
+                self.reach_prompt()
+                state = self.classify_ios()
+            elif state == "off":
+                state = self.power_on_normally()
+            else:
+                raise ConversionError(f"the switch is in an unexpected state ({state}); restore needs it "
+                                      f"running the converted 2960-X IOS")
+        else:
+            raise ConversionError("couldn't get the switch to the 2960-X IOS prompt")
+
+        self.session_setup()
+        v = self.version = self.sw.show_version()
+        if meta.get("switch_serial") and v.serial and meta["switch_serial"] != v.serial:
+            self.ui.warn(f"This backup was taken from switch {meta['switch_serial']}, but this switch is "
+                         f"{v.serial}. The firmware isn't unit-specific, but check it's the right file.")
+            if not self.ui.yes_no("Restore it to this switch anyway?", False):
+                raise Abort("backup is from another switch")
+
+        self.ui.step(f"Restoring {d}")
+        sub, _ = self.sw.dir_flash(f"flash:/{d}/")
+        on_flash = image in sub and sub[image].size == size and \
+            self.sw.verify_md5(f"flash:/{d}/{image}") == md5
+        if on_flash:
+            self.ui.ok(f"flash:/{d}/{image} is already on the switch and matches the backup.")
+        else:
+            _, free = self.sw.dir_flash()
+            if 0 <= free < size + 2 * 1048576:
+                raise ConversionError(f"only {free // 1048576} MB of flash free; the backup needs "
+                                      f"{size // 1048576 + 2} MB")
+            self.sw.ios(f"mkdir flash:{d}", check=False, answers=[(r"Create directory filename \[[^\]]*\]\? ?$", "")])
+            self.net.ensure_ip(60)
+            self.ui.info(f"Copying the backup onto the switch (about {size // 1048576} MB; flash writes take a "
+                         f"few minutes, the console may go quiet).")
+            self.critical = "writing the restored firmware to flash"
+            r = self.sw.ios(f"archive tar /xtract tftp://{self.net.pc_ip}/{name} flash:/{d}/", timeout=45 * 60,
+                            check=False, heartbeat=heartbeat(self.ui, "extracting the backup to flash", every=60))
+            self.critical = None
+            if r.errors:
+                raise ConversionError(f"archive tar /xtract failed: {'; '.join(r.errors)}")
+            got = self.sw.verify_md5(f"flash:/{d}/{image}",
+                                     heartbeat=heartbeat(self.ui, "verifying MD5 on the switch", every=30))
+            if got != md5:
+                raise ConversionError(f"restored image MD5 is {got}, the backup's is {md5}; not switching to it")
+            self.ui.ok(f"flash:/{d}/{image} restored, MD5 matches ({md5}).")
+
+        target = f"flash:/{d}/{image}"
+        self.sw.config([f"boot system {target}"])
+        boot = self.sw.boot_path()
+        if target.replace("flash:/", "flash:") not in boot.replace("flash:/", "flash:"):
+            raise ConversionError(f"couldn't set BOOT (it is '{boot}')")
+        self.ui.ok(f"BOOT = {boot}")
+        lines = [f"Restored {d} from {backup} (MD5 {md5})", f"BOOT = {boot}"]
+
+        if self.o.reset and self.ui.yes_no("Also erase the configuration and VLANs (factory defaults)?", True):
+            self.sw.ios("delete /force flash:vlan.dat", check=False)
+            for x in ("pnp-info", "pnp-tech"):
+                self.sw.ios(f"delete /force /recursive flash:{x}", check=False, timeout=120)
+            self.sw.ios("write erase", answers=[(r"\[confirm\] ?$", "")], timeout=60)
+            lines.append("Configuration erased")
+        if self.fw is None:
+            self.ui.info("The 2960-X IOS stays on flash too (delete it later if you want the space back).")
+
+        self.ui.step("Rebooting into the Instant Access software")
+        s = Stream(self.con)
+        run(self.con, "reload", prompt=IOS_PROMPT,
+            answers=[(r"Save\? \[yes/no\]: ?$", "no"), (r"Proceed with reload\? \[confirm\]", "")],
+            return_on=[r"Proceed with reload\? \[confirm\]", r"Reload requested"], timeout=60)
+        state = self.watch_boot(s, timeout=30 * 60, expect_ia=True)
+        if state != "ios-ia":
+            self.report.problems.append(f"after reload the switch ended in state '{state}', not the IA image")
+            raise ConversionError(f"the switch didn't start the Instant Access image (state '{state}')")
+        self.wait_until_settled(s)
+        lines.append("Instant Access image booted")
+        self.report.add("Restore", lines)
+        self.ui.ok("The switch is back on its original Instant Access firmware. (The upgraded boot loader "
+                   "stays; the Instant Access image boots with it.)")
+
+    def power_on_normally(self) -> str:
+        self.ui.instruct("Power on the switch normally", [
+            "Plug in a power cord. Do NOT hold the MODE button this time."])
+        self.ui.pause("Press Enter, then plug in the power")
+        s = Stream(self.con)
+        try:
+            s.expect([("out", r"\S")], timeout=600, heartbeat=heartbeat(self.ui, "waiting for power-on", every=30))
+        except ConsoleTimeout:
+            raise ConversionError("nothing appeared on the console; check the power and the console cable")
+        return self.watch_boot(Stream(self.con, start=s.start), expect_ia=True)
+
+    def wait_until_settled(self, s: Stream, quiet: float = 90, timeout: float = 20 * 60) -> None:
+        """After an image has started: wait through any microcode programming until the
+        console is quiet (or shows 'Press RETURN')."""
+        programming = False
+        deadline = time.time() + timeout
+        hb = heartbeat(self.ui, "waiting for start-up to finish", every=60)
+        while time.time() < deadline:
+            try:
+                name, _ = s.expect([("micro", r"Front-end Microcode IMG MGR: Programming device"),
+                                    ("micro_done", r"Microcode programming complete\."),
+                                    ("ret", r"Press RETURN to get started")], timeout=10, heartbeat=hb)
+            except ConsoleTimeout:
+                if not programming and self.con.idle_for() > quiet:
+                    return
+                continue
+            if name == "micro":
+                programming = True
+                self.critical = "programming the PoE/PHY microcode"
+                self.ui.danger("Programming PoE/PHY microcode. DO NOT POWER OFF (a few minutes).")
+            elif name == "micro_done":
+                programming = False
+                self.critical = None
+                self.ui.ok("Microcode programming complete.")
+            elif name == "ret" and not programming:
+                return
+        self.critical = None

@@ -1,13 +1,6 @@
-"""Firmware checks: MD5, extracting the IOS image from the .tar, and building the
-web Device Manager patch.
+"""Firmware checks: MD5, and extracting the IOS image from the .tar.
 
-Web UI patch: the Device Manager's JavaScript works out the port count and PoE type
-from the model name with `name.split('-')[2]`, which assumes names like
-`WS-C2960X-48FPD-L`. On a C6800IA the model is `C6800IA-48FPDR` (only two parts), so the
-page crashes and stays blank after login. The patch adds a helper `cdModelSeg()` that
-falls back to the first part starting with two digits ("48FPDR"), and rewrites every
-`<model>.split('-')[N]` to use it. It is generated from the tar's own files, so it
-adapts to other IOS releases.
+Web UI patching lives in webui.py.
 """
 from __future__ import annotations
 
@@ -15,24 +8,10 @@ import hashlib
 import os
 import re
 import tarfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 IMAGE_RE = re.compile(r"^(c2960x-universalk9-mz\.\d{3}-[0-9a-z]+\.[A-Za-z0-9]+)(\.bin)?$")
 TAR_RE = re.compile(r"^c2960x-universalk9-tar\.\d{3}-[0-9a-z]+\.[A-Za-z0-9]+\.tar$")
-
-PATCH_RX = re.compile(r"(versionInfo\.ShowVersion\.name|modelNumber)\.split\('-'\)\[([0-9])\]")
-PATCH_HELPER = """/* C6800IA patch: model names like "C6800IA-48FPDR" have fewer '-' parts than
-   "WS-C2960X-48FPD-L". Return part [idx] if present, else the first part that
-   starts with two digits (e.g. "48FPDR"). Unchanged behaviour for normal names. */
-function cdModelSeg(name, idx) {
-    var p = String(name).split('-');
-    if (p[idx] !== undefined) { return p[idx]; }
-    for (var i = 0; i < p.length; i++) { if (/^[0-9]{2}/.test(p[i])) { return p[i]; } }
-    return p[p.length - 1];
-}
-"""
-HELPER_HOST = "utils/services/commonServices.js"   # loaded on every page: define the helper here
-
 
 class FirmwareError(Exception):
     pass
@@ -84,7 +63,6 @@ class Firmware:
     bin_md5: str
     tar_path: str | None = None
     tar_size: int = 0
-    patches: dict[str, str] = field(default_factory=dict)   # html-relative path -> local patched file
 
     @property
     def bin_name(self) -> str:
@@ -105,7 +83,7 @@ def _safe_rel(name: str) -> bool:
 
 
 def load(path: str, workdir: str, expected_md5: str | None, say) -> Firmware:
-    """Validate the firmware file and prepare everything the switch will download.
+    """Validate the firmware file and extract the image the boot loader will download.
     `say(msg)` reports progress. Raises FirmwareError on problems."""
     path = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(path):
@@ -172,37 +150,9 @@ def _load_tar(path: str, workdir: str, say) -> Firmware:
             bin_md5 = h.hexdigest()
         say(f"Image {image_base}.bin: {member.size} bytes, MD5 {bin_md5}")
 
-        # --- web UI patch ---------------------------------------------------
-        patches: dict[str, str] = {}
-        html_prefix = f"{image_base}/html/"
-        js = [n for n, m in members.items()
-              if m.isfile() and n.startswith(html_prefix) and n.endswith(".js") and _safe_rel(n)]
-        changed: dict[str, str] = {}
-        for n in js:
-            text = tf.extractfile(members[n]).read().decode("utf-8", "surrogateescape")
-            new = PATCH_RX.sub(r"cdModelSeg(\1, \2)", text)
-            if new != text:
-                changed[n[len(html_prefix):]] = new
-        if changed:
-            host = HELPER_HOST if f"{html_prefix}{HELPER_HOST}" in members else None
-            if host and host not in changed:
-                changed[host] = tf.extractfile(members[html_prefix + host]).read().decode(
-                    "utf-8", "surrogateescape")
-            for rel, text in changed.items():
-                if host is None or rel == host:   # no common file: define the helper in each file
-                    text = PATCH_HELPER + text
-                dst = os.path.join(fwdir, "webui-patch", rel)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with open(dst, "w", encoding="utf-8", errors="surrogateescape") as f:
-                    f.write(text)
-                patches[rel] = dst
-            say(f"Web UI patch prepared for {len(patches)} file(s): {', '.join(sorted(patches))}")
-        elif js:
-            say("Web UI: no model-name parsing found in this release's JavaScript; no patch needed.")
-
     return Firmware(source=path, kind="tar", image_base=image_base, version=ios_version(image_base),
                     bin_path=bin_local, bin_size=member.size, bin_md5=bin_md5,
-                    tar_path=path, tar_size=os.path.getsize(path), patches=patches)
+                    tar_path=path, tar_size=os.path.getsize(path))
 
 
 def inner_bin_md5(tar_path: str) -> tuple[str, str, int] | None:

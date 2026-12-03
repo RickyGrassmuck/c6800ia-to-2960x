@@ -7,21 +7,23 @@ The C6800IA-48FPD/48FPDR/48TD and similar models are 2960-X hardware. Out of the
 "Instant Access" firmware, which only works as a remote line card of a Catalyst 6500/6800 parent.
 After loading regular 2960-X IOS they work as independent managed switches: 48 x 1G PoE+, 2 x 10G SFP+, FlexStack-Plus.
 
-> **Status:** v0.1. Written from a complete, logged manual conversion of a C6800IA-48FPDR.
+> **Status:** v0.2. Written from a complete, logged manual conversion of a C6800IA-48FPDR.
 > The script itself has **not yet been run end-to-end on hardware**. Read the console output as it runs,
 > and report anything that doesn't match.
 
 ## What the script does
 
-1. **Firmware.** Checks the `.tar` against Cisco's MD5 and extracts the IOS image. It also generates a small
-   patch for the web Device Manager, which shows a blank page on C6800IA models without it.
+1. **Firmware.** Checks the `.tar` against Cisco's MD5 and extracts the IOS image. It also prepares the web
+   Device Manager patch, which fixes a blank page on C6800IA models. The patch is used automatically only on
+   the IOS versions it was tested on (see [Web UI patches](#web-ui-patches)).
 2. **PC setup.**
    - Gives the Ethernet port you choose a private address. It can be a USB adapter or a spare built-in port.
      The subnet is checked against your existing networks.
    - With NetworkManager, the address lives in a dedicated profile. Its high autoconnect priority stops other
      profiles from taking the port when the link comes up.
-   - Opens the firewall on that port only, using the firewalld `trusted` zone.
-   - Starts `dnsmasq` to serve TFTP, plus DHCP for test devices.
+   - Checks for firewalld or ufw. It doesn't change the firewall unless you pass `--open-firewall`
+     (see [Firewall](#firewall)).
+   - Starts `dnsmasq` to serve TFTP from the session folder, plus DHCP for test devices.
 3. **Boot loader.**
    - Guides you through powering on with **MODE** held, and tells you when to let go.
    - At the `switch:` prompt it sets up the network and copies the image to flash.
@@ -31,7 +33,7 @@ After loading regular 2960-X IOS they work as independent managed switches: 48 x
    - Declines the setup dialog and stops PnP discovery.
    - If the old image starts after the upgrade (`BOOT` not kept), it walks you through one more MODE-button start.
 5. **Old firmware.** Backs up the original Instant Access image to the PC and verifies its MD5 against the
-   switch. Then it deletes the image from the switch.
+   switch. Then it deletes the image from the switch. `--restore` puts it back later.
 6. **Web Device Manager** (default; `--no-webui` skips it).
    - Installs IOS and the web UI into their own directory with `archive download-sw`.
    - Reboots into that copy and applies the web UI patch.
@@ -94,8 +96,28 @@ the front-port tests need someone to move cables.
 
 ### Converting several switches
 
-Pass `--keep-network` to keep the network profile and TFTP files between units. Clean up at the end with
-`./c6800-convert --cleanup`.
+Use a separate `--workdir` per unit, so each unit's backup and report stay apart. Pass `--keep-network` to
+keep the NetworkManager profile between units, and remove it at the end with `./c6800-convert --cleanup`.
+
+### Restoring the original firmware
+
+```bash
+./c6800-convert --workdir switch1 --restore        # newest backup in switch1/backup/
+./c6800-convert --restore switch1/backup/c6800ia-universalk9-mz.152-4t.E1.tar
+```
+
+Use the same cables as for the conversion. The switch should be running the converted 2960-X IOS, or be off.
+
+The script then:
+
+1. Copies the backup back into flash and checks its MD5.
+2. Points `BOOT` at it.
+3. Erases the configuration. `--no-reset` keeps it.
+4. Reboots into the Instant Access image.
+
+The 2960-X IOS stays on flash. The upgraded boot loader also stays, and the Instant Access image boots
+with it. If the backup was taken from a different switch (checked by serial
+number), the script asks before going ahead.
 
 ## Options
 
@@ -106,20 +128,23 @@ Pass `--keep-network` to keep the network profile and TFTP files between units. 
 | `--iface NIC` | Ethernet interface cabled to MGMT |
 | `--allow-internet-iface` | Allow the interface that carries the default route |
 | `--subnet CIDR` | Link subnet. Default: first free of `10.10.10.0/24`, `10.254.254.0/24`, `172.31.254.0/24`, `192.168.254.0/24`. The PC gets `.1` and the switch `.2`. |
-| `--tftp-root DIR` | Default `/var/lib/tftpboot/c6800-convert` |
+| `--open-firewall` | Allow all traffic on the switch-link interface in firewalld or ufw during the run, and undo it afterwards. Without it, the firewall is never changed. |
+| `--tftp-root DIR` | Folder to serve files from. Default `<workdir>/tftp`. |
 | `--no-dhcp` | Don't offer DHCP to test devices |
 | `--no-webui` | Skip the web Device Manager. The image stays as `flash:<image>.bin`. |
+| `--force-webui-patch` | Use web UI patches on IOS versions they weren't tested on. This is for non-interactive runs; interactive runs ask instead. |
 | `--no-backup` | Don't back up the original Instant Access firmware |
 | `--tests full\|basic\|none` | Which tests to run (see above) |
-| `--no-reset` | Keep the switch configured at the end. Nothing is saved; use `write memory` if you want to keep it. |
+| `--no-reset` | Keep the switch configured at the end. Nothing is saved; use `write memory` if you want to keep it. With `--restore`, don't erase the configuration. |
 | `--no-wait-final-boot` | Don't wait for the final clean boot |
 | `--tftp-boot` | **Experimental.** Boot the image over TFTP instead of copying it to flash first. Saves about 10 minutes, but may need one more MODE-button start. Falls back to copying if the boot loader can't do it. |
 | `-y`, `--non-interactive` | No questions |
-| `--keep-network` | Keep the PC network setup and TFTP files |
+| `--restore [TAR]` | Put the original Instant Access firmware back from a backup this script made |
+| `--keep-network` | Keep the NetworkManager profile afterwards |
 | `--workdir DIR` | Session folder. Default `./c6800-session-<time>`. Reuse it when resuming so the backup isn't redone. |
 | `--quiet-console` | Don't mirror the switch console on screen |
 | `--preflight` | Check everything and change nothing |
-| `--cleanup` | Remove the network profile and TFTP files, then exit |
+| `--cleanup` | Remove the network profile kept with `--keep-network`, then exit |
 
 ## Files written
 
@@ -132,7 +157,9 @@ The session folder `c6800-session-<time>/` contains:
 | `dnsmasq.log` | TFTP and DHCP activity |
 | `report.md` | Switch details, health checks and test results |
 | `backup/c6800ia-...tar` | The original firmware |
-| `firmware/` | The extracted image and the generated web UI patch |
+| `backup/c6800ia-...tar.json` | Which switch the backup came from, and its MD5 |
+| `firmware/` | The extracted image and the patched web UI files |
+| `tftp/` | What the switch downloads (hard links or copies). Removed at the end. |
 
 ## Don't power off when…
 
@@ -147,11 +174,53 @@ The script shows a red banner during these steps:
 Ctrl-C in the script is safe at any time. If the switch is busy with one of these steps, the script tells
 you to leave it running.
 
-## Going back to Instant Access
+## Firewall
 
-1. Serve `backup/c6800ia-....tar` over TFTP.
-2. On the converted switch, run `archive tar /xtract tftp://<pc>/<file>.tar flash:<dir>/`, then
-   `boot system flash:<dir>/<dir>.bin`, then reload.
+The script never changes your firewall unless you pass `--open-firewall`.
+
+- **Without the flag**, it detects firewalld and ufw. If one is active and may block the switch link, it
+  shows how to allow the link yourself and asks whether to continue. With `-y` it warns and continues.
+- **With the flag**, it allows all traffic arriving on the switch-link interface, and only that interface,
+  for the run. It undoes the change at the end, even if the run fails.
+  - **firewalld:** the interface goes into the `trusted` zone. When NetworkManager manages the interface,
+    the zone is set on the script's own profile.
+  - **ufw:** it adds the rule `allow in on <interface>`.
+
+It opens the whole interface rather than just ports 67 and 69, for two reasons. TFTP continues on random
+high ports after the first packet. And the cable leads only to the switch.
+
+Other nftables or iptables rules aren't inspected. If TFTP fails, check them with `sudo nft list ruleset`.
+
+The TFTP server (dnsmasq) runs as your user after start-up, so it can read the session folder.
+
+## Web UI patches
+
+The web Device Manager has a bug on C6800IA models: the page stays blank after login. Patches live in
+`c6800conv/webui_patches/`, one folder per patch:
+
+```text
+webui_patches/c6800ia-model-name/
+    patch.json      what to change, and the IOS versions it was tested on
+    cdModelSeg.js   code the patch adds
+```
+
+`patch.json` holds these fields:
+
+| Field | Contents |
+|---|---|
+| `tested_versions` | IOS versions as `show version` prints them, e.g. `15.2(7)E14` |
+| `replace` | Regex replacements on the web UI's JavaScript |
+| `prepend` | Files to add at the top of a JavaScript file |
+| `marker` | A word that shows a file is already patched |
+| `expected_files` | For each tested version, exactly which files the patch must change. The patch isn't used if a tar differs. |
+
+A patch is used automatically only on its `tested_versions`. For any other version, an interactive run asks
+(default no), and a non-interactive run skips it unless you pass `--force-webui-patch`. The script also
+checks the switch is running the same version before copying the files.
+
+To support another IOS release, test the patch there and add the version to `tested_versions` and
+`expected_files`. For a different fix, add a new folder. The patches are applied on the PC to the files
+inside the firmware tar, so the repository holds only the patch rules, never Cisco's files.
 
 ## Good to know
 

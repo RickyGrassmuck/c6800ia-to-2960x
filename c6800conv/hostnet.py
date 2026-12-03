@@ -6,7 +6,6 @@
 * Configures the address with NetworkManager (a dedicated, high-priority profile, so
   another profile that also matches the interface can't grab it when the link comes up),
   or with `ip addr` if NetworkManager doesn't manage the interface.
-* Opens the firewall for TFTP/DHCP on that interface only (firewalld 'trusted' zone).
 """
 from __future__ import annotations
 
@@ -148,7 +147,6 @@ class HostNetwork:
         self.prefix = subnet.prefixlen
         self.dhcp_range = (str(hosts[99]), str(hosts[149])) if len(hosts) > 150 else None
         self.use_nm = nm_available() and nm_device_state(iface) not in ("", "unmanaged")
-        self._fw_added = False
         self._ip_added = False
 
     @property
@@ -157,7 +155,6 @@ class HostNetwork:
 
     # ------------------------------------------------------------------ setup
     def setup(self) -> None:
-        fw = firewalld_running()
         if self.use_nm:
             exists = run(["nmcli", "-t", "-f", "NAME", "connection", "show"], check=False).stdout.splitlines()
             settings = ["connection.interface-name", self.iface,
@@ -165,10 +162,9 @@ class HostNetwork:
                         "ipv4.gateway", "", "ipv4.never-default", "yes", "ipv4.ignore-auto-dns", "yes",
                         "ipv6.method", "disabled",
                         "connection.autoconnect", "yes", "connection.autoconnect-priority", "100"]
-            if fw:
-                settings += ["connection.zone", "trusted"]
             if PROFILE in exists:
-                run(["nmcli", "connection", "modify", PROFILE, *settings], sudo=True)
+                # also clear a firewall zone left by an earlier run; firewall.py sets it only if asked
+                run(["nmcli", "connection", "modify", PROFILE, *settings, "connection.zone", ""], sudo=True)
             else:
                 run(["nmcli", "connection", "add", "type", "ethernet", "con-name", PROFILE,
                      "ifname", self.iface, *settings[2:]], sudo=True)
@@ -179,21 +175,13 @@ class HostNetwork:
                              f"it whenever the address goes missing.")
             self._nm_up()
             self.ui.ok(f"NetworkManager profile '{PROFILE}': {self.iface} = {self.pc_ip}/{self.prefix} "
-                       f"(no gateway, never the default route{', firewall zone trusted' if fw else ''})")
+                       f"(no gateway, never the default route)")
         else:
             run(["ip", "link", "set", self.iface, "up"], sudo=True)
             if not self.has_ip():
                 run(["ip", "addr", "add", f"{self.pc_ip}/{self.prefix}", "dev", self.iface], sudo=True)
                 self._ip_added = True
-            if fw:
-                run(["firewall-cmd", "--zone=trusted", "--change-interface=" + self.iface], sudo=True)
-                self._fw_added = True
             self.ui.ok(f"{self.iface} = {self.pc_ip}/{self.prefix} (set with 'ip addr'; not NetworkManager-managed)")
-        if not fw:
-            ufw = which("ufw") and run(["systemctl", "is-active", "ufw"], check=False).stdout.strip() == "active"
-            if ufw:
-                self.ui.warn(f"ufw is active. If transfers fail, allow TFTP/DHCP on this link: "
-                             f"sudo ufw allow in on {self.iface}")
 
     def _other_profiles(self) -> list[str]:
         p = run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"], check=False)
@@ -251,14 +239,8 @@ class HostNetwork:
             else:
                 self.ui.info(f"Kept NetworkManager profile '{PROFILE}' (remove later: sudo nmcli connection delete {PROFILE}).")
             return
-        if self._fw_added:
-            run(["firewall-cmd", "--zone=trusted", "--remove-interface=" + self.iface], sudo=True, check=False)
         if remove and self._ip_added:
             run(["ip", "addr", "del", f"{self.pc_ip}/{self.prefix}", "dev", self.iface], sudo=True, check=False)
-
-
-def firewalld_running() -> bool:
-    return bool(which("firewall-cmd")) and run(["firewall-cmd", "--state"], check=False).stdout.strip() == "running"
 
 
 def remove_profile_only() -> bool:

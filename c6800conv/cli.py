@@ -1,4 +1,4 @@
-"""Command line: gather choices, set up the PC, run the conversion, clean up."""
+"""Command line: gather choices, set up the PC, run the conversion (or restore), clean up."""
 from __future__ import annotations
 
 import argparse
@@ -8,14 +8,15 @@ import sys
 import time
 
 from . import __version__
+from . import firewall
 from . import firmware as fwmod
-from . import hostnet, services, system
+from . import hostnet, services, system, webui
 from .console import Console, ConsoleError, PortBusy
 from .procedure import ConversionError, Converter, Options
 from .switch import SwitchError
 from .ui import UI, Abort
 
-DEFAULT_TFTP_ROOT = "/var/lib/tftpboot/c6800-convert"
+LEGACY_TFTP_ROOT = "/var/lib/tftpboot/c6800-convert"   # used by v0.1
 
 EPILOG = """\
 examples:
@@ -30,7 +31,11 @@ examples:
   Check everything without changing anything:
     ./c6800-convert --preflight c2960x-universalk9-tar.152-7.E14.tar
 
-  Remove the network profile and TFTP files kept with --keep-network:
+  Put the original Instant Access firmware back (backup from an earlier run):
+    ./c6800-convert --workdir switch1 --restore
+    ./c6800-convert --restore switch1/backup/c6800ia-universalk9-mz.152-4t.E1.tar
+
+  Remove the network profile kept with --keep-network:
     ./c6800-convert --cleanup
 """
 
@@ -53,30 +58,43 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="allow using the interface that carries this PC's default route (it gets reconfigured)")
     g.add_argument("--subnet", help="private /24 for the PC<->switch link (default: first free of "
                                     + ", ".join(hostnet.DEFAULT_SUBNETS) + ")")
-    g.add_argument("--tftp-root", default=DEFAULT_TFTP_ROOT, help=f"where files are served from (default {DEFAULT_TFTP_ROOT})")
+    g.add_argument("--open-firewall", action="store_true",
+                   help="allow all traffic on the switch-link interface in firewalld/ufw during the run "
+                        "(undone at the end). Without it the firewall is never changed")
+    g.add_argument("--tftp-root", help="folder files are served from (default: <workdir>/tftp)")
     g.add_argument("--no-dhcp", action="store_true", help="don't run a DHCP server for test devices")
     g = ap.add_argument_group("what to do")
     g.add_argument("--no-webui", action="store_true", help="don't install the web Device Manager (installed by default from the .tar)")
+    g.add_argument("--force-webui-patch", action="store_true",
+                   help="also apply web UI patches on IOS versions they weren't tested on (non-interactive; "
+                        "interactive runs ask instead)")
     g.add_argument("--no-backup", action="store_true", help="don't back up the original Instant Access firmware to this PC")
     g.add_argument("--tests", choices=["full", "basic", "none"],
                    help="full: health + web + front-port/PoE/VLAN tests (default when interactive); "
                         "basic: health + web (default with -y); none: health checks only")
-    g.add_argument("--no-reset", action="store_true", help="don't reset the switch to factory defaults at the end")
+    g.add_argument("--no-reset", action="store_true",
+                   help="don't reset the switch to factory defaults at the end (with --restore: don't erase the config)")
     g.add_argument("--no-wait-final-boot", action="store_true", help="don't wait for the final clean boot")
     g.add_argument("--tftp-boot", action="store_true",
                    help="EXPERIMENTAL: boot the image over TFTP from the boot loader instead of copying it to "
                         "flash first (saves ~10 min; may need one extra MODE-button power cycle)")
+    g.add_argument("--restore", nargs="?", const="auto", metavar="BACKUP_TAR",
+                   help="put the original Instant Access firmware back from a backup this script made "
+                        "(default: the newest backup in --workdir or ./*/backup/)")
     g = ap.add_argument_group("running")
     g.add_argument("-y", "--non-interactive", action="store_true",
                    help="no questions: use options/defaults; physical steps are announced and waited for")
     g.add_argument("--keep-network", action="store_true",
-                   help="keep the network profile and TFTP files afterwards (for converting another unit)")
-    g.add_argument("--workdir", help="folder for logs, report and backup (default ./c6800-session-<time>)")
+                   help="keep the network profile afterwards (for converting another unit)")
+    g.add_argument("--workdir", help="folder for logs, report, backup and TFTP files (default ./c6800-session-<time>)")
     g.add_argument("--quiet-console", action="store_true", help="don't mirror the switch console on screen")
     g.add_argument("--preflight", action="store_true", help="check firmware, tools, console and interface; change nothing")
-    g.add_argument("--cleanup", action="store_true", help="remove the network profile and TFTP files, then exit")
+    g.add_argument("--cleanup", action="store_true", help="remove the network profile left by --keep-network, then exit")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    if a.restore and a.firmware:
+        ap.error("--restore doesn't take a firmware file")
+    return a
 
 
 INTRO = """\
@@ -98,16 +116,28 @@ to factory defaults. Re-run the same command after any interruption: it detects 
 switch is and carries on.
 """
 
+INTRO_RESTORE = """\
+C6800IA: restore the original Instant Access firmware  (v{ver})
+
+Needs the same cables as the conversion (console to CONSOLE, Ethernet to MGMT) and a backup
+made by this script. The switch should be running the converted 2960-X IOS (or be off).
+"""
+
 
 class Session:
     def __init__(self, ui: UI, a: argparse.Namespace, workdir: str):
         self.ui, self.a, self.workdir = ui, a, workdir
+        self.tftp_root = os.path.abspath(a.tftp_root) if a.tftp_root else os.path.join(workdir, "tftp")
         self.sudo = system.SudoKeeper()
         self.net: hostnet.HostNetwork | None = None
         self.dns: services.Dnsmasq | None = None
         self.con: Console | None = None
         self.conv: Converter | None = None
         self.fw: fwmod.Firmware | None = None
+        self.webui_ps: webui.PatchSet | None = None
+        self.backup: str | None = None
+        self.firewalls: list[firewall.Firewall] = []      # ones to open (--open-firewall)
+        self.opened: list[firewall.Firewall] = []
         self.need_acl = False
         self.host_changed = False      # network/TFTP set up on this PC (so cleanup applies)
 
@@ -142,7 +172,45 @@ class Session:
             ui.warn("A .bin has no web Device Manager; it will be skipped. Use the .tar to get it.")
         if a.tftp_boot and not fw.tar_path:
             raise Abort("--tftp-boot needs the .tar (the image is installed from it afterwards)")
+        if fw.kind == "tar" and not a.no_webui:
+            try:
+                chosen, untested = webui.select(fw.version, ui, a.force_webui_patch)
+                self.webui_ps = webui.build(chosen, untested, fw.tar_path, fw.image_base, fw.version,
+                                            os.path.join(self.workdir, "firmware"), ui.info, ui.warn)
+            except webui.WebUIPatchError as e:
+                raise Abort(f"web UI patch problem: {e}")
+            if not self.webui_ps.files:
+                ui.warn("The web Device Manager will be installed without a patch. On C6800IA models it "
+                        "probably shows a blank page after login (the switch itself works fine).")
         return fw
+
+    def choose_backup(self) -> str:
+        ui, a = self.ui, self.a
+        ui.step("1. Backup to restore")
+        if a.restore != "auto":
+            path = os.path.abspath(os.path.expanduser(a.restore))
+        else:
+            pats = ([os.path.join(self.workdir, "backup", "c6800ia-*.tar")] if a.workdir else []) + \
+                   ["*/backup/c6800ia-*.tar", "c6800ia-*.tar"]
+            found = sorted({os.path.abspath(p) for pat in pats for p in glob.glob(pat)},
+                           key=os.path.getmtime, reverse=True)
+            if not found:
+                raise Abort("no backup found (looked in <workdir>/backup and ./*/backup); give the path: "
+                            "--restore path/to/c6800ia-....tar")
+            if len(found) > 1 and ui.interactive:
+                path = found[ui.choose("Which backup?", found, 0)]
+            else:
+                path = found[0]
+                if len(found) > 1:
+                    ui.info(f"Several backups found; using the newest. Others: {', '.join(found[1:])}")
+        name = os.path.basename(path)
+        if not (os.path.isfile(path) and name.startswith("c6800ia-") and name.endswith(".tar")):
+            raise Abort(f"{path}: expected a c6800ia-....tar backup made by this script")
+        inner = fwmod.inner_bin_md5(path)
+        if not inner:
+            raise Abort(f"{path} has no .bin inside")
+        ui.ok(f"Backup: {path} ({inner[0]}, {inner[2]} bytes, MD5 {inner[1]})")
+        return path
 
     def choose_console(self) -> str:
         ui, a = self.ui, self.a
@@ -206,9 +274,39 @@ class Session:
         ui.ok(f"Interface: {nic.name} ({'USB' if nic.usb else 'built-in'}, {nic.driver})")
         return nic
 
+    def check_firewall(self, net: hostnet.HostNetwork) -> list[str]:
+        """Detect firewalld/ufw. Never changes anything here; returns plan lines."""
+        ui, a = self.ui, self.a
+        ui.step("4. Firewall")
+        found = firewall.detect(hostnet.PROFILE if net.use_nm else None)
+        if not found:
+            ui.ok("No active firewalld or ufw firewall.")
+            hint = firewall.other_rules_hint()
+            if hint:
+                ui.info(hint)
+            return []
+        lines = []
+        for fw in found:
+            if fw.allows(net.iface):
+                ui.ok(f"{fw.name} is active and already allows traffic on {net.iface}; nothing to change.")
+                continue
+            if a.open_firewall:
+                ui.info(f"{fw.name} is active: traffic on {net.iface} will be allowed during the run and the "
+                        f"change undone afterwards (--open-firewall).")
+                self.firewalls.append(fw)
+                lines.append(f"Allow traffic on {net.iface} in {fw.name} during the run (undone afterwards)")
+            else:
+                ui.warn(f"{fw.name} is active and this script won't change it without --open-firewall. "
+                        + fw.blocked_hint(net.iface))
+                if not ui.yes_no("Continue without changing the firewall?", True):
+                    raise Abort(f"stopped; re-run with --open-firewall or allow {net.iface} in {fw.name} yourself")
+                lines.append(f"{fw.name} left unchanged (transfers fail if it blocks {net.iface})")
+        return lines
+
     # -------------------------------------------------------------------- run
     def run(self) -> int:
         ui, a = self.ui, self.a
+        restoring = a.restore is not None
         for tool in ("ip", "ping"):
             if not system.which(tool):
                 raise Abort(f"'{tool}' is required (iproute2 / iputils)")
@@ -218,31 +316,47 @@ class Session:
             if not a.preflight:
                 raise Abort("install dnsmasq and re-run")
 
-        self.fw = fw = self.choose_firmware()
+        if restoring:
+            self.backup = self.choose_backup()
+        else:
+            self.fw = self.choose_firmware()
+        fw = self.fw
         dev = self.choose_console()
         nic = self.choose_iface()
         subnet, notes = hostnet.pick_subnet(a.subnet, nic.name)
         for n in notes:
             ui.info(n)
         self.net = net = hostnet.HostNetwork(ui, nic.name, subnet)
+        fw_lines = self.check_firewall(net)
         conflicts = services.port_conflicts()
 
-        opts = Options(webui=not a.no_webui and fw.kind == "tar", backup=not a.no_backup,
+        opts = Options(webui=not a.no_webui and bool(fw) and fw.kind == "tar", backup=not a.no_backup,
                        tftp_boot=a.tftp_boot, tests=a.tests or ("full" if ui.interactive else "basic"),
                        reset=not a.no_reset, wait_final_boot=not a.no_wait_final_boot)
         ui.step("Plan")
         plan = [f"PC {nic.name} = {net.pc_ip}/{net.prefix}, switch MGMT = {net.sw_ip} "
-                f"({'NetworkManager profile ' + hostnet.PROFILE if net.use_nm else 'ip addr'})",
-                f"TFTP files in {a.tftp_root}" + ("" if a.no_dhcp else f"; DHCP for test devices "
-                                                  f"{net.dhcp_range[0]}-{net.dhcp_range[1]}" if net.dhcp_range else ""),
-                f"Load IOS {fw.version} from the boot loader"
-                + (" (EXPERIMENTAL: TFTP boot)" if opts.tftp_boot else " (copy to flash, ~10 min)"),
-                ("Back up the original firmware to this PC, then delete it from the switch"
-                 if opts.backup else "Delete the original firmware without a backup"),
-                ("Install IOS + web Device Manager into its own directory (~25 min) and patch the web UI"
-                 if opts.webui else "No web Device Manager"),
-                f"Health checks; tests: {opts.tests}",
-                "Reset to factory defaults at the end" if opts.reset else "Leave the configuration as is"]
+                f"({'NetworkManager profile ' + hostnet.PROFILE if net.use_nm else 'ip addr'})"] + fw_lines
+        dhcp = "" if a.no_dhcp or not net.dhcp_range else f"; DHCP for test devices {net.dhcp_range[0]}-{net.dhcp_range[1]}"
+        plan.append(f"TFTP files in {self.tftp_root}{dhcp}")
+        if restoring:
+            plan += [f"Copy {os.path.basename(self.backup)} back onto the switch, check its MD5, set BOOT to it",
+                     "Erase the configuration and VLANs" if opts.reset else "Keep the configuration",
+                     "Reboot into the Instant Access firmware"]
+        else:
+            if self.webui_ps and self.webui_ps.patches:
+                ids = ", ".join(p.id + (" (UNTESTED on this version)" if p.id in self.webui_ps.untested else "")
+                                for p in self.webui_ps.patches)
+                patch_note = f" and apply web UI patch: {ids}"
+            else:
+                patch_note = " (no web UI patch)"
+            plan += [f"Load IOS {fw.version} from the boot loader"
+                     + (" (EXPERIMENTAL: TFTP boot)" if opts.tftp_boot else " (copy to flash, ~10 min)"),
+                     ("Back up the original firmware to this PC, then delete it from the switch"
+                      if opts.backup else "Delete the original firmware without a backup"),
+                     (f"Install IOS + web Device Manager into its own directory (~25 min){patch_note}"
+                      if opts.webui else "No web Device Manager"),
+                     f"Health checks; tests: {opts.tests}",
+                     "Reset to factory defaults at the end" if opts.reset else "Leave the configuration as is"]
         for i, p in enumerate(plan, 1):
             ui.info(f"{i}. {p}")
         if conflicts:
@@ -261,13 +375,19 @@ class Session:
         ui.step("Setting up this PC")
         self.host_changed = True
         net.setup()
-        files = {fw.bin_name: fw.bin_path}
-        if fw.tar_path:
-            files[fw.tar_name] = fw.tar_path
-        for rel, local in fw.patches.items():
-            files[f"webui-patch/{rel}"] = local
-        services.stage_tftp_root(ui, a.tftp_root, files)
-        self.dns = services.Dnsmasq(ui, net, a.tftp_root, os.path.join(self.workdir, "dnsmasq.log"),
+        for f in self.firewalls:
+            ui.ok(f.open(net.iface))
+            self.opened.append(f)
+        if restoring:
+            files = {os.path.basename(self.backup): self.backup}
+        else:
+            files = {fw.bin_name: fw.bin_path}
+            if fw.tar_path:
+                files[fw.tar_name] = fw.tar_path
+            if self.webui_ps:
+                files.update(self.webui_ps.tftp_files())
+        services.stage_tftp_root(ui, self.tftp_root, files)
+        self.dns = services.Dnsmasq(ui, net, self.tftp_root, os.path.join(self.workdir, "dnsmasq.log"),
                                     dhcp=not a.no_dhcp)
         self.dns.start()
 
@@ -280,13 +400,16 @@ class Session:
         ui.ok(f"Console open; switch output is shown dimmed and saved to {self.workdir}/console.log")
 
         ui.instruct("Cabling (the switch can be off or on for now)", [
-            f"Console cable: PC -> switch port labelled CONSOLE (the RJ-45 next to MGMT; NOT MGMT itself).",
+            "Console cable: PC -> switch port labelled CONSOLE (the RJ-45 next to MGMT; NOT MGMT itself).",
             f"Ethernet cable: {nic.name} -> switch port labelled MGMT.",
             "Nothing else needs to be plugged into the switch."])
         ui.pause("Press Enter when the cables are connected")
 
-        self.conv = Converter(opts, ui, self.con, net, self.dns, fw, self.workdir)
-        self.conv.run()
+        self.conv = Converter(opts, ui, self.con, net, self.dns, fw, self.workdir, self.webui_ps)
+        if restoring:
+            self.conv.restore(self.backup)
+        else:
+            self.conv.run()
         return 0
 
     def finish(self, ok: bool) -> None:
@@ -295,34 +418,40 @@ class Session:
             self.con.close()
         if self.dns:
             self.dns.stop()
+        for f in self.opened:              # firewall changes are always undone
+            try:
+                f.close()
+                ui.ok(f"Undid the {f.name} change for {self.net.iface}.")
+            except Exception as e:
+                ui.warn(f"Couldn't undo the {f.name} change: {e}")
         if self.net and self.host_changed:
             keep = a.keep_network
             if ui.interactive:
                 try:
-                    keep = not ui.yes_no("Remove the temporary network profile and TFTP files from this PC? "
+                    keep = not ui.yes_no("Remove the temporary network profile from this PC? "
                                          "(Answer no if you're converting another switch next.)", not a.keep_network)
                 except Abort:
                     keep = True
             try:
                 self.net.teardown(remove=not keep)
-                if not keep:
-                    services.remove_tftp_root(a.tftp_root)
-                    ui.ok(f"Removed {a.tftp_root}.")
-                else:
-                    ui.info(f"Kept {a.tftp_root} and the network setup (remove later with --cleanup).")
             except Exception as e:      # cleanup must not hide the real result
                 ui.warn(f"Cleanup problem: {e}")
+        if self.host_changed and services.remove_tftp_root(self.tftp_root):
+            ui.ok(f"Removed the TFTP copies in {self.tftp_root}.")
         self.sudo.stop()
         if self.conv:
             self.write_report(ok)
 
     def write_report(self, ok: bool) -> None:
         c, fw = self.conv, self.fw
-        path = os.path.join(self.workdir, "report.md")
+        path = os.path.join(self.workdir, "report-restore.md" if self.backup else "report.md")
         header = [f"- Date: {time.strftime('%Y-%m-%d %H:%M')}",
-                  f"- Result: {'completed' if ok else 'NOT completed (see script.log / console.log)'}",
-                  f"- Firmware: {os.path.basename(fw.source)} -> IOS {fw.version}, {fw.bin_name} MD5 {fw.bin_md5}",
-                  f"- Script: c6800-convert {__version__}"]
+                  f"- Result: {'completed' if ok else 'NOT completed (see script.log / console.log)'}"]
+        if fw:
+            header.append(f"- Firmware: {os.path.basename(fw.source)} -> IOS {fw.version}, {fw.bin_name} MD5 {fw.bin_md5}")
+        if self.backup:
+            header.append(f"- Restored from: {self.backup}")
+        header.append(f"- Script: c6800-convert {__version__}")
         c.report.write(path, header)
         self.ui.info(f"Report: {path}")
 
@@ -334,9 +463,11 @@ def do_cleanup(ui: UI, a: argparse.Namespace) -> int:
         ui.ok(f"Removed NetworkManager profile '{hostnet.PROFILE}'.")
     else:
         ui.info(f"No NetworkManager profile '{hostnet.PROFILE}' found.")
-    if os.path.isdir(a.tftp_root):
-        services.remove_tftp_root(a.tftp_root)
-        ui.ok(f"Removed {a.tftp_root}.")
+    if os.path.isdir(LEGACY_TFTP_ROOT):
+        system.run(["rm", "-rf", "--", LEGACY_TFTP_ROOT], sudo=True, check=False)
+        ui.ok(f"Removed {LEGACY_TFTP_ROOT} (from an older version of this script).")
+    ui.info("Session folders (c6800-session-*/) hold your logs, reports and firmware backups; delete them yourself "
+            "when you no longer need them.")
     sudo.stop()
     return 0
 
@@ -353,7 +484,7 @@ def main(argv=None) -> int:
     system.set_logger(ui.log)
     if a.cleanup:
         return do_cleanup(ui, a)
-    print(INTRO.format(ver=__version__))
+    print((INTRO_RESTORE if a.restore else INTRO).format(ver=__version__))
     ui.info(f"Session folder (logs, report, backup): {workdir}")
     s = Session(ui, a, workdir)
     ok = False
@@ -362,7 +493,7 @@ def main(argv=None) -> int:
         ok = rc == 0 and not a.preflight
         if ok:
             ui.step("Finished")
-            ui.ok("Conversion complete. You can unplug the console and Ethernet cables.")
+            ui.ok(("Restore" if a.restore else "Conversion") + " complete. You can unplug the console and Ethernet cables.")
         return rc
     except KeyboardInterrupt:
         crit = s.conv.critical if s.conv else None
