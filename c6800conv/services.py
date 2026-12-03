@@ -39,8 +39,11 @@ class _Proc:
         threading.Thread(target=self._pump, daemon=True, name=f"{self.label}-out").start()
 
     def _pump(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
         with open(self.logpath, "a") as log:
-            for line in self.proc.stdout:
+            for line in proc.stdout:
                 line = line.rstrip("\n")
                 log.write(f"{time.strftime('%H:%M:%S')} {line}\n")
                 log.flush()
@@ -59,18 +62,19 @@ class _Proc:
             return "\n".join(l for _, l in self.lines[-n:])
 
     def stop(self, pid_hint: int | None = None) -> None:
-        if not self.running():
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
             return
-        self.proc.terminate()            # sudo relays SIGTERM to the command
+        proc.terminate()                 # sudo relays SIGTERM to the command
         try:
-            self.proc.wait(5)
+            proc.wait(5)
         except subprocess.TimeoutExpired:
             if pid_hint:
                 run(["kill", str(pid_hint)], sudo=True, check=False)
             try:
-                self.proc.wait(5)
+                proc.wait(5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                proc.kill()
 
 
 class Dnsmasq(_Proc):
@@ -107,8 +111,8 @@ class Dnsmasq(_Proc):
                    + (f", DHCP {self.net.dhcp_range[0]}-{self.net.dhcp_range[1]}" if self.dhcp and self.net.dhcp_range else "")
                    + f" (log: {self.logpath})")
 
-    def stop(self) -> None:
-        pid = None
+    def stop(self, pid_hint: int | None = None) -> None:
+        pid = pid_hint
         try:
             pid = int(open(PIDFILE).read().strip())
         except (OSError, ValueError):
@@ -161,8 +165,8 @@ class Receiver(_Proc):
             time.sleep(0.5)
         return None
 
-    def stop(self) -> None:
-        super().stop(self.pid)
+    def stop(self, pid_hint: int | None = None) -> None:
+        super().stop(pid_hint or self.pid)
 
 
 def stage_tftp_root(ui, root: str, files: dict[str, str]) -> None:

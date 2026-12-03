@@ -18,11 +18,12 @@ from dataclasses import dataclass, field
 
 from . import firmware as fwmod
 from . import webui
-from .console import IOS_PROMPT, LOADER_PROMPT, ConsoleTimeout, Stream, run
+from .console import IOS_PROMPT, LOADER_PROMPT, Console, ConsoleTimeout, Stream, run
+from .hostnet import HostNetwork
 from .hostnet import ping as host_ping
-from .services import Receiver
-from .switch import Switch, SwitchError, port_short, wake
-from .ui import Abort, fmt_duration
+from .services import Dnsmasq, Receiver
+from .switch import Switch, SwitchError, Version, port_short, wake
+from .ui import UI, Abort, fmt_duration
 
 
 class ConversionError(Exception):
@@ -79,7 +80,8 @@ def heartbeat(ui, label, notes=None, every: float = 60):
 
 
 class Converter:
-    def __init__(self, opts: Options, ui, con, net, dns, fw: fwmod.Firmware | None, workdir: str,
+    def __init__(self, opts: Options, ui: UI, con: Console, net: HostNetwork, dns: Dnsmasq,
+                 fw: fwmod.Firmware | None, workdir: str,
                  webui_ps: webui.PatchSet | None = None):
         self.o, self.ui, self.con, self.net, self.dns, self.fw = opts, ui, con, net, dns, fw
         self.workdir = workdir
@@ -88,15 +90,24 @@ class Converter:
         self.report = Report()
         self.critical: str | None = None     # set while powering off would be harmful
         self.enable_secret: str | None = None
-        self.version = None
+        self.version: Version | None = None
         self.loader_version = ""
         self.fa0_configured = False
         self.webui_installed = False
         self.backups: list[str] = []
         self.tests_done: list[str] = []
 
+    @property
+    def firmware(self) -> fwmod.Firmware:
+        """The firmware for conversion steps. Restore runs without one, so a conversion step
+        reached during a restore is a bug: stop with a clear error instead of crashing."""
+        if self.fw is None:
+            raise ConversionError("internal error: a conversion step needs the firmware, but none was loaded")
+        return self.fw
+
     # ================================================================== main
     def run(self) -> None:
+        _ = self.firmware                 # fail early (before touching the switch) if missing
         state = self.detect()
         for _ in range(8):
             if state == "ios-2960x":
@@ -233,7 +244,7 @@ class Converter:
     # ======================================================== boot loader
     def loader_phase(self) -> str:
         self.ui.step("Boot loader: load the new IOS image")
-        fw = self.fw
+        fw = self.firmware
         r = self.sw.loader("flash_init", timeout=300,
                            heartbeat=heartbeat(self.ui, "initialising flash (fsck)", every=20))
         if "done Initializing Flash" not in r.text and "already" not in r.text.lower():
@@ -315,7 +326,7 @@ class Converter:
         self.ui.info("Experimental --tftp-boot: trying to boot the image straight over TFTP.")
         self.loader_network()
         s = Stream(self.con)
-        self.con.send(f"boot tftp://{self.net.pc_ip}/{self.fw.bin_name}\r")
+        self.con.send(f"boot tftp://{self.net.pc_ip}/{self.firmware.bin_name}\r")
         try:
             name, _ = s.expect([("ok", r"uncompressed and installed|Cisco IOS Software"),
                                 ("fail", r"(?m)^switch: ?$")], timeout=20 * 60,
@@ -489,17 +500,17 @@ class Converter:
         self.ui.step("Checking the running image")
         v = self.version = self.sw.show_version()
         self.ui.info(f"Software {v.software} {v.version}; image {v.image}; boot loader {v.loader}")
-        if v.version != self.fw.version:
-            self.ui.warn(f"Running {v.version}, but the firmware file is {self.fw.version}.")
-            if not self.fw.tar_path:
-                self.report.problems.append(f"Running {v.version}, firmware file is {self.fw.version}")
-        if v.image.startswith("flash") and os.path.basename(v.image) == self.fw.bin_name:
+        if v.version != self.firmware.version:
+            self.ui.warn(f"Running {v.version}, but the firmware file is {self.firmware.version}.")
+            if not self.firmware.tar_path:
+                self.report.problems.append(f"Running {v.version}, firmware file is {self.firmware.version}")
+        if v.image.startswith("flash") and os.path.basename(v.image) == self.firmware.bin_name:
             md5 = self.sw.verify_md5(v.image, heartbeat=heartbeat(self.ui, "verifying MD5 on the switch", every=30))
-            if md5 == self.fw.bin_md5:
+            if md5 == self.firmware.bin_md5:
                 self.ui.ok(f"MD5 of {v.image} on the switch matches ({md5}).")
             else:
-                self.report.problems.append(f"MD5 of {v.image} is {md5}, expected {self.fw.bin_md5}")
-                self.ui.error(f"MD5 of {v.image} on the switch is {md5}, expected {self.fw.bin_md5}! "
+                self.report.problems.append(f"MD5 of {v.image} is {md5}, expected {self.firmware.bin_md5}")
+                self.ui.error(f"MD5 of {v.image} on the switch is {md5}, expected {self.firmware.bin_md5}! "
                               f"The flash copy is corrupt; re-run the conversion.")
                 raise ConversionError("image on flash is corrupt")
 
@@ -576,7 +587,7 @@ class Converter:
     def install_image_dir(self) -> bool:
         """`archive download-sw` the tar: installs IOS (+ web UI) into flash:/<image dir>/.
         Returns True if a reload is needed to boot from it."""
-        fw = self.fw
+        fw = self.firmware
         if not fw.tar_path or not (self.o.webui or self.o.tftp_boot):
             if self.o.webui and not fw.tar_path:
                 self.ui.warn("The web Device Manager needs the .tar firmware; skipping it (you gave a .bin).")
@@ -632,7 +643,7 @@ class Converter:
         self.session_setup()
 
     def patch_webui(self) -> None:
-        fw, ps = self.fw, self.webui_ps
+        fw, ps = self.firmware, self.webui_ps
         if not (self.o.webui and ps and ps.files):
             return
         sub, _ = self.sw.dir_flash(f"flash:/{fw.image_dir}/")
@@ -654,7 +665,7 @@ class Converter:
         self.report.add("Web Device Manager", [f"Installed from {fw.tar_name}"] + lines)
 
     def delete_loose_bin(self) -> None:
-        fw = self.fw
+        fw = self.firmware
         if not self.version or f"/{fw.image_dir}/" not in self.version.image:
             return
         entries, _ = self.sw.dir_flash()
@@ -767,8 +778,8 @@ class Converter:
                 break
             time.sleep(3)
         results = []
-        if status == 200 and self.fw.version in body:
-            results.append(f"HTTP server answers with authentication; 'show version' over HTTP reports {self.fw.version}")
+        if status == 200 and self.firmware.version in body:
+            results.append(f"HTTP server answers with authentication; 'show version' over HTTP reports {self.firmware.version}")
             self.ui.ok(results[-1])
         else:
             self.report.problems.append(f"web server check failed (HTTP {status})")

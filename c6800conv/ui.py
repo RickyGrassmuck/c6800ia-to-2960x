@@ -10,6 +10,7 @@ import re
 import sys
 import threading
 import time
+from typing import TextIO
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -23,7 +24,7 @@ class UI:
         self.interactive = interactive
         self.mirror_console = mirror_console
         self.color = sys.stdout.isatty()
-        self._log = open(logfile, "a", encoding="utf-8")
+        self._log: TextIO | None = open(logfile, "a", encoding="utf-8")
         self._lock = threading.RLock()
         self._console_midline = False
         self._holding = False
@@ -37,8 +38,22 @@ class UI:
 
     def log(self, text: str) -> None:
         with self._lock:
-            self._log.write(_ANSI.sub("", text) + "\n")
-            self._log.flush()
+            if self._log is None:
+                return
+            try:
+                self._log.write(_ANSI.sub("", text) + "\n")
+                self._log.flush()
+            except OSError:
+                pass              # a full disk must not stop the conversion
+
+    def close(self) -> None:
+        with self._lock:
+            if self._log is not None:
+                try:
+                    self._log.close()
+                except OSError:
+                    pass
+                self._log = None
 
     def _print(self, text: str, log: bool = True) -> None:
         with self._lock:

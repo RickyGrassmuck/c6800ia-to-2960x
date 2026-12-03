@@ -147,7 +147,10 @@ def build(patches: list[PatchDef], untested: list[str], tar_path: str, image_bas
 
         def text_of(rel: str) -> str:
             if rel not in original:
-                original[rel] = tf.extractfile(members[rel]).read().decode("utf-8", "surrogateescape")
+                f = tf.extractfile(members[rel])
+                if f is None:
+                    raise WebUIPatchError(f"can't read html/{rel} from the tar")
+                original[rel] = f.read().decode("utf-8", "surrogateescape")
             return original[rel]
 
         current: dict[str, str] = {}
