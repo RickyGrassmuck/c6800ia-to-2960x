@@ -141,6 +141,8 @@ def _load_tar(path: str, workdir: str, say) -> Firmware:
         else:
             say(f"Extracting {image_base}.bin from the tar ...")
             src = tf.extractfile(member)
+            if src is None:
+                raise FirmwareError(f"can't read {bins[0]} from the tar")
             h = hashlib.md5()
             with open(bin_local + ".part", "wb") as out:
                 for block in iter(lambda: src.read(1 << 20), b""):
@@ -161,6 +163,9 @@ def inner_bin_md5(tar_path: str) -> tuple[str, str, int] | None:
     with tarfile.open(tar_path, "r:") as tf:
         for m in tf.getmembers():
             if m.isfile() and m.name.endswith(".bin") and _safe_rel(m.name):
-                md5, n = md5_stream(tf.extractfile(m))
+                f = tf.extractfile(m)
+                if f is None:
+                    return None
+                md5, n = md5_stream(f)
                 return m.name, md5, n
     return None

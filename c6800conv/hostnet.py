@@ -121,13 +121,17 @@ def pick_subnet(requested: str | None, iface: str) -> tuple[ipaddress.IPv4Networ
     notes = []
     if requested:
         net = ipaddress.ip_network(requested, strict=False)
+        if not isinstance(net, ipaddress.IPv4Network):
+            raise RuntimeError(f"--subnet must be IPv4 (the boot loader only does IPv4), not {requested}")
+        if net.num_addresses < 4:
+            raise RuntimeError(f"--subnet {requested} is too small (use a /24 or at least a /29)")
         clash = [str(u) for u in used if u.overlaps(net)]
         if clash:
             notes.append(f"{net} overlaps networks this PC already uses ({', '.join(clash)}); "
                          f"the switch may be unreachable or your LAN may be disturbed.")
         return net, notes
     for cand in DEFAULT_SUBNETS:
-        net = ipaddress.ip_network(cand)
+        net = ipaddress.IPv4Network(cand)
         clash = [str(u) for u in used if u.overlaps(net)]
         if not clash:
             return net, notes

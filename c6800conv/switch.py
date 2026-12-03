@@ -5,6 +5,7 @@ import re
 import time
 from dataclasses import dataclass
 
+from .ui import UI
 from .console import (IOS_PROMPT, LOADER_PROMPT, Console, ConsoleError, Result, Stream, run)
 
 
@@ -33,7 +34,7 @@ class Version:
 
 
 class Switch:
-    def __init__(self, con: Console, ui):
+    def __init__(self, con: Console, ui: UI):
         self.con = con
         self.ui = ui
 

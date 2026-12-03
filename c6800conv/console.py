@@ -21,7 +21,7 @@ import termios
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Iterable
+from typing import BinaryIO, Callable, Iterable
 
 # Prompts -------------------------------------------------------------------------
 IOS_PROMPT = re.compile(r"^([A-Za-z0-9_.-]+)(\([a-z0-9-]+\))?([>#]) ?$")
@@ -89,7 +89,9 @@ class Console:
         self.on_send: Callable[[str], None] | None = None
         self._raw = bytearray()
         self._lock = threading.Lock()
-        self._log = open(raw_log, "ab")
+        self._log: BinaryIO | None = open(raw_log, "ab")
+        self._out_lock = threading.Lock()   # reader thread and close() both flush output
+        self._thread: threading.Thread | None = None
         self._pending = ""
         self.last_rx = time.time()
         self.fd = -1
@@ -120,11 +122,16 @@ class Console:
         termios.tcflush(fd, termios.TCIOFLUSH)
         self.fd = fd
         self._running = True
-        threading.Thread(target=self._reader, name="console-reader", daemon=True).start()
+        self._thread = threading.Thread(target=self._reader, args=(fd,), name="console-reader", daemon=True)
+        self._thread.start()
 
     def close(self) -> None:
+        """Stop reading, flush what's pending, and close the port and the log. Safe to call
+        more than once, and on a console that never opened."""
         self._running = False
-        time.sleep(0.4)
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
         self._flush_out(final=True)
         if self.fd >= 0:
             try:
@@ -132,17 +139,25 @@ class Console:
             except OSError:
                 pass
             self.fd = -1
+        with self._out_lock:
+            if self._log is not None:
+                try:
+                    self._log.close()
+                except OSError:
+                    pass
+                self._log = None
 
     # ------------------------------------------------------------------ reader
-    def _reader(self) -> None:
+    def _reader(self, fd: int) -> None:
+        # uses its own copy of the descriptor: close() only closes it after this thread ends
         while self._running:
             try:
-                r, _, _ = select.select([self.fd], [], [], 0.3)
-                data = os.read(self.fd, 4096) if r else b""
+                r, _, _ = select.select([fd], [], [], 0.3)
+                data = os.read(fd, 4096) if r else b""
             except BlockingIOError:
                 continue
-            except OSError as e:          # EIO: USB console adapter unplugged
-                self.error = e
+            except (OSError, ValueError) as e:   # EIO: USB console adapter unplugged
+                self.error = e if isinstance(e, OSError) else OSError(str(e))
                 self._running = False
                 break
             if data:
@@ -163,6 +178,10 @@ class Console:
     def _flush_out(self, final: bool = False) -> None:
         """Write pending output to log + terminal, holding back a tail that could be the
         start of a secret (the echo of a typed password arrives in 16-byte pieces)."""
+        with self._out_lock:
+            self._flush_out_locked(final)
+
+    def _flush_out_locked(self, final: bool) -> None:
         s = self._mask(self._pending)
         hold = 0
         if not final:
@@ -173,8 +192,12 @@ class Console:
                         break
         out, self._pending = (s[:len(s) - hold], s[len(s) - hold:]) if hold else (s, "")
         if out:
-            self._log.write(out.encode("latin-1", "replace"))
-            self._log.flush()
+            if self._log is not None:
+                try:
+                    self._log.write(out.encode("latin-1", "replace"))
+                    self._log.flush()
+                except OSError:
+                    pass          # a full disk must not stop the conversion; output is still mirrored
             self.mirror(out)
 
     # ------------------------------------------------------------------ access
@@ -190,6 +213,8 @@ class Console:
         return time.time() - self.last_rx
 
     def check_alive(self) -> None:
+        if self.fd < 0:
+            raise ConsoleError(f"console port {self.path} isn't open")
         if self.error:
             raise ConsoleError(f"console port {self.path} stopped working ({self.error}). "
                                f"Was the USB console cable unplugged?")
@@ -199,12 +224,13 @@ class Console:
         self.check_alive()
         if self.on_send and text.strip():
             self.on_send(self._mask(text.strip()))
+        fd = self.fd
         data = text.encode("latin-1", "replace")
         for i in range(0, len(data), chunk):
             piece = data[i:i + chunk]
             while piece:
                 try:
-                    n = os.write(self.fd, piece)
+                    n = os.write(fd, piece)
                     piece = piece[n:]
                 except BlockingIOError:
                     time.sleep(0.02)

@@ -172,7 +172,7 @@ class Session:
             ui.warn("A .bin has no web Device Manager; it will be skipped. Use the .tar to get it.")
         if a.tftp_boot and not fw.tar_path:
             raise Abort("--tftp-boot needs the .tar (the image is installed from it afterwards)")
-        if fw.kind == "tar" and not a.no_webui:
+        if fw.kind == "tar" and fw.tar_path and not a.no_webui:
             try:
                 chosen, untested = webui.select(fw.version, ui, a.force_webui_patch)
                 self.webui_ps = webui.build(chosen, untested, fw.tar_path, fw.image_base, fw.version,
@@ -316,11 +316,12 @@ class Session:
             if not a.preflight:
                 raise Abort("install dnsmasq and re-run")
 
+        fw: fwmod.Firmware | None = None
+        backup: str | None = None
         if restoring:
-            self.backup = self.choose_backup()
+            backup = self.backup = self.choose_backup()
         else:
-            self.fw = self.choose_firmware()
-        fw = self.fw
+            fw = self.fw = self.choose_firmware()
         dev = self.choose_console()
         nic = self.choose_iface()
         subnet, notes = hostnet.pick_subnet(a.subnet, nic.name)
@@ -338,11 +339,11 @@ class Session:
                 f"({'NetworkManager profile ' + hostnet.PROFILE if net.use_nm else 'ip addr'})"] + fw_lines
         dhcp = "" if a.no_dhcp or not net.dhcp_range else f"; DHCP for test devices {net.dhcp_range[0]}-{net.dhcp_range[1]}"
         plan.append(f"TFTP files in {self.tftp_root}{dhcp}")
-        if restoring:
-            plan += [f"Copy {os.path.basename(self.backup)} back onto the switch, check its MD5, set BOOT to it",
+        if backup is not None:
+            plan += [f"Copy {os.path.basename(backup)} back onto the switch, check its MD5, set BOOT to it",
                      "Erase the configuration and VLANs" if opts.reset else "Keep the configuration",
                      "Reboot into the Instant Access firmware"]
-        else:
+        elif fw is not None:
             if self.webui_ps and self.webui_ps.patches:
                 ids = ", ".join(p.id + (" (UNTESTED on this version)" if p.id in self.webui_ps.untested else "")
                                 for p in self.webui_ps.patches)
@@ -378,14 +379,17 @@ class Session:
         for f in self.firewalls:
             ui.ok(f.open(net.iface))
             self.opened.append(f)
-        if restoring:
-            files = {os.path.basename(self.backup): self.backup}
-        else:
-            files = {fw.bin_name: fw.bin_path}
+        files: dict[str, str] = {}
+        if backup is not None:
+            files[os.path.basename(backup)] = backup
+        elif fw is not None:
+            files[fw.bin_name] = fw.bin_path
             if fw.tar_path:
-                files[fw.tar_name] = fw.tar_path
+                files[os.path.basename(fw.tar_path)] = fw.tar_path
             if self.webui_ps:
                 files.update(self.webui_ps.tftp_files())
+        else:
+            raise Abort("internal error: neither firmware nor a backup was chosen")
         services.stage_tftp_root(ui, self.tftp_root, files)
         self.dns = services.Dnsmasq(ui, net, self.tftp_root, os.path.join(self.workdir, "dnsmasq.log"),
                                     dhcp=not a.no_dhcp)
@@ -406,22 +410,28 @@ class Session:
         ui.pause("Press Enter when the cables are connected")
 
         self.conv = Converter(opts, ui, self.con, net, self.dns, fw, self.workdir, self.webui_ps)
-        if restoring:
-            self.conv.restore(self.backup)
+        if backup is not None:
+            self.conv.restore(backup)
         else:
             self.conv.run()
         return 0
 
     def finish(self, ok: bool) -> None:
         ui, a = self.ui, self.a
-        if self.con:
-            self.con.close()
-        if self.dns:
-            self.dns.stop()
+        if self.con is not None:
+            try:
+                self.con.close()
+            except Exception as e:
+                ui.warn(f"Problem closing the console: {e}")
+        if self.dns is not None:
+            try:
+                self.dns.stop()
+            except Exception as e:
+                ui.warn(f"Problem stopping dnsmasq: {e}")
         for f in self.opened:              # firewall changes are always undone
             try:
                 f.close()
-                ui.ok(f"Undid the {f.name} change for {self.net.iface}.")
+                ui.ok(f"Undid the {f.name} change" + (f" for {self.net.iface}." if self.net else "."))
             except Exception as e:
                 ui.warn(f"Couldn't undo the {f.name} change: {e}")
         if self.net and self.host_changed:
@@ -444,6 +454,8 @@ class Session:
 
     def write_report(self, ok: bool) -> None:
         c, fw = self.conv, self.fw
+        if c is None:
+            return
         path = os.path.join(self.workdir, "report-restore.md" if self.backup else "report.md")
         header = [f"- Date: {time.strftime('%Y-%m-%d %H:%M')}",
                   f"- Result: {'completed' if ok else 'NOT completed (see script.log / console.log)'}"]
@@ -483,7 +495,10 @@ def main(argv=None) -> int:
             mirror_console=not a.quiet_console)
     system.set_logger(ui.log)
     if a.cleanup:
-        return do_cleanup(ui, a)
+        try:
+            return do_cleanup(ui, a)
+        finally:
+            ui.close()
     print((INTRO_RESTORE if a.restore else INTRO).format(ver=__version__))
     ui.info(f"Session folder (logs, report, backup): {workdir}")
     s = Session(ui, a, workdir)
@@ -511,4 +526,7 @@ def main(argv=None) -> int:
         ui.info("Fix the problem and re-run the same command; it carries on from where the switch is.")
         return 1
     finally:
-        s.finish(ok)
+        try:
+            s.finish(ok)
+        finally:
+            ui.close()
