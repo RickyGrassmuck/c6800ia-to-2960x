@@ -150,8 +150,9 @@ class Converter:
     # ============================================================ detection
     def detect(self) -> str:
         self.ui.step("Checking what the switch is doing")
-        for _ in range(3):
-            what, s = wake(self.con)
+        silent = 0
+        for _ in range(6):
+            what, s = wake(self.con, wait=3.0 if not silent else 8.0)
             if what == "loader":
                 self.ui.ok("The switch is at the boot loader prompt (switch:).")
                 return "loader"
@@ -167,7 +168,11 @@ class Converter:
                 self.ui.info("The switch is printing output (booting?). Watching it.")
                 return "booting"
             if what == "silent":
-                break
+                silent += 1               # twice in a row (the second time waiting longer): off
+                if silent >= 2:
+                    break
+                continue
+            silent = 0                    # 'unclear': part of a line, then a pause; ask again
         self.ui.info("No response on the console: the switch is probably off.")
         return "off"
 
@@ -176,14 +181,16 @@ class Converter:
         if "(config" in p:
             self.sw.ios("end", check=False)
         r = self.sw.ios("show version | include Software", check=False, timeout=30)
-        if "C2960X Software" in r.output:
-            m = re.search(r"Version ([^,\s]+)", r.output)
+        # r.text, not r.output: syslog is still on, and output printed right after a message lands
+        # on the message's line, which the output parser drops
+        if "C2960X Software" in r.text:
+            m = re.search(r"C2960X Software \([^)]*\), Version ([^,\s]+)", r.text)
             self.ui.ok(f"IOS running: C2960X {m.group(1) if m else ''}")
             return "ios-2960x"
-        if "C6800IA" in r.output:
+        if "C6800IA Software" in r.text:
             self.ui.info("The switch is running the original Instant Access (C6800IA) software.")
             return "ios-ia"
-        self.ui.warn(f"Unrecognised software:\n{r.output.strip()}")
+        self.ui.warn(f"Unrecognised software:\n{r.text.strip()[-600:]}")
         return "ios-other"
 
     # ======================================================== Mode button
@@ -364,12 +371,14 @@ class Converter:
                 ("restart", r"will now restart"),
                 ("micro", r"Front-end Microcode IMG MGR: Programming device"),
                 ("micro_done", r"Microcode programming complete\."),
-                ("banner", r"Cisco IOS Software, (\S+) Software \(([^)]+)\), Version ([^,\s]+)"),
+                # patterns match while text is still arriving at 9600 baud: end each on a delimiter
+                ("banner", r"Cisco IOS Software, (\S+) Software \(([^)]+)\), Version ([^,\s]+),"),
                 ("post_fail", r"POST: [^\n]*Status Failed"),
                 ("ret", r"Press RETURN to get started"),
+                ("ret", r"(?m)configuration dialog\? \[yes/no\]: ?$"),  # joined after 'Press RETURN'
                 ("loader", r"(?m)^switch: ?$"),
                 ("pwrec", r"default configuration \(y/n\)\?"),
-                ("boot_err", r"Error loading \"[^\"]+\"|boot: cannot [^\n]*")]
+                ("boot_err", r"Error loading \"[^\"]+\"|boot: cannot [^\n]*\n")]
 
         def notes(elapsed, idle):
             if phase["label"].startswith("upgrading") or phase["label"].startswith("programming"):
@@ -429,32 +438,51 @@ class Converter:
 
     def reach_prompt(self) -> None:
         """After 'Press RETURN': get to a CLI prompt, declining the setup dialog. PnP discovery
-        can hold the dialog back for ~2 minutes; that's normal."""
+        can hold the dialog back for ~2 minutes; that's normal.
+
+        Questions are answered only once the console has been quiet for a moment and the question
+        is the last thing printed, and only once per question: IOS keeps Enter presses typed during
+        the PnP wait and feeds them to the dialog ("% Please answer 'yes' or 'no'." + the question
+        again), and answering both copies would type a stray "no" at the Switch> prompt."""
         s = Stream(self.con)
         self.con.send("\r")
         hb = heartbeat(self.ui, "waiting for the CLI (PnP discovery delays the setup dialog ~2 min)", every=30)
-        deadline = time.time() + 600
-        while True:
-            try:
-                name, _ = s.expect([("dialog", r"(?m)initial configuration dialog\? \[yes/no\]: ?$"),
-                                    ("autoinstall", r"(?m)terminate autoinstall\? \[yes\]: ?$"),
-                                    ("ret", r"RETURN to get started"),
-                                    ("prompt", r"(?m)^[A-Za-z0-9_.-]+[>#] ?$")],
-                                   timeout=max(5, deadline - time.time()), heartbeat=hb)
-            except ConsoleTimeout:
-                raise ConversionError("no CLI prompt after booting")
-            if name == "dialog":
-                self.ui.info("Declining the initial configuration dialog.")
-                self.con.send("no\r")
-            elif name == "autoinstall":
-                self.con.send("yes\r")
-            elif name == "ret":
-                time.sleep(1)
-                self.con.send("\r")
-            else:
-                time.sleep(2)
-                if IOS_PROMPT.match(s.update().rstrip("\n").rsplit("\n", 1)[-1].strip()):
+        t0 = time.time()
+        deadline, last_beat = t0 + 600, t0
+        acted = s.received            # output received when we last typed something
+        last_key = t0
+        while time.time() < deadline:
+            self.con.check_alive()
+            text = s.update()
+            last = s.last_line()
+            # a question printed right after a syslog message is on the message's line
+            raw_last = text.rstrip("\n").rsplit("\n", 1)[-1].strip()
+            idle = self.con.idle_for()
+            if idle >= 0.6:
+                if IOS_PROMPT.match(last):
                     return
+                if s.received != acted:
+                    answer = None
+                    if raw_last.endswith("[yes/no]:") and "configuration dialog" in raw_last:
+                        self.ui.info("Declining the initial configuration dialog.")
+                        answer = "no\r"
+                    elif "terminate autoinstall?" in raw_last and raw_last.endswith("]:"):
+                        answer = "yes\r"
+                    elif "RETURN to get started" in raw_last:
+                        answer = "\r"
+                    if answer is not None:
+                        self.con.send(answer)
+                        acted, last_key = s.received, time.time()
+                        continue
+            if idle > 30 and time.time() - last_key > 30:
+                self.con.send("\r")          # nothing happening: press Enter again
+                acted, last_key = s.received, time.time()
+            now = time.time()
+            if now - last_beat >= 2:
+                last_beat = now
+                hb(now - t0, idle)
+            time.sleep(0.2)
+        raise ConversionError("no CLI prompt after booting")
 
     # =========================================================== IOS setup
     def ensure_enabled(self) -> None:
@@ -483,11 +511,12 @@ class Converter:
     def session_setup(self) -> None:
         """Run after every boot: privileged mode, no paging, quiet console, MGMT address."""
         self.ensure_enabled()
+        # syslog first: until it's off, messages can land in the middle of any command's output
+        self.sw.config(["no logging console", "line con 0", "exec-timeout 0 0", "exit",
+                        "no ip domain-lookup"], check=False)
         self.sw.ios("terminal length 0")
         self.sw.ios("terminal width 512", check=False)
         self.sw.ios("pnpa service discovery stop", check=False, timeout=90)
-        self.sw.config(["no logging console", "line con 0", "exec-timeout 0 0", "exit",
-                        "no ip domain-lookup"], check=False)
         self.mgmt_up()
 
     def mgmt_up(self) -> None:
@@ -626,7 +655,7 @@ class Converter:
                             timeout=90 * 60, check=False,
                             heartbeat=heartbeat(self.ui, "archive download-sw", notes, every=60))
             self.critical = None
-            if "All software images installed" not in r.output:
+            if "All software images installed" not in r.text:
                 tail = "\n".join(r.output.strip().split("\n")[-15:])
                 raise ConversionError(f"archive download-sw didn't finish:\n{tail}")
             self.ui.ok(f"Installed into flash:/{fw.image_dir}/.")

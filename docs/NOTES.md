@@ -60,6 +60,18 @@ These notes come from the full console transcript of converting a C6800IA-48FPDR
   prompts `Password:`. The console idle timeout is 10 minutes.
 - **Long commands.** These echo scrolled (`Switch#$...tail`). Pasting long lines at full speed truncated them;
   typing in 16-byte chunks 50 ms apart works.
+- **Syslog on the console.** Until `no logging console`, messages such as
+  `Mar  1 00:12:34.567: %SYS-5-CONFIG_I: Configured from console by console` arrive at any moment. Each
+  starts on a new line but isn't followed by one, so the next output continues on the same line: right
+  after a prompt (`Switch#` then the message), inside an echoed command (`...Fan  is not presentshow e`),
+  or with the prompt glued to its end (`...changed state to upSwitch#`). Right after boot, PnP and link
+  messages come every few seconds. The script ignores message lines when looking for prompts and parsing
+  output, and keeps a prompt glued to the end of one.
+- **Pagers.** IOS prints ` --More-- ` and, once a key is pressed, erases it with 9 backspaces, 8 spaces and
+  9 backspaces. The boot loader's ` -- MORE --` stays on screen. `terminal length 0` is set after each boot.
+- **Setup dialog and type-ahead.** An Enter pressed during the PnP wait is kept and consumed by the dialog
+  (`% Please answer 'yes' or 'no'.` and the question again). Only the last copy of the question may be
+  answered; answering both types `no` at `Switch>`, which IOS looks up as a host name.
 - **MGMT port.** `FastEthernet0` is routed with no VRF, and TFTP/archive work over it. The boot loader's
   IP settings don't carry into IOS.
 - **`show env all`.** The keyword is `env`; `show environment all` also works.
