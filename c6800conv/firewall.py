@@ -35,7 +35,8 @@ class Firewall:
     def open(self, iface: str) -> str:
         raise NotImplementedError
 
-    def close(self) -> None:
+    def close(self) -> list[str]:
+        """Undo open(). Returns problems (empty if everything was undone)."""
         raise NotImplementedError
 
     def blocked_hint(self, iface: str) -> str:
@@ -49,6 +50,7 @@ class Firewalld(Firewall):
         self.nm_profile = nm_profile
         self.iface: str | None = None
         self.prev_zone: str | None = None
+        self.runtime_changed = False      # firewall-cmd changed the zone directly (not via the profile)
         self.opened = False
 
     @staticmethod
@@ -73,30 +75,49 @@ class Firewalld(Firewall):
 
     def open(self, iface: str) -> str:
         self.iface = iface
+        self.prev_zone = self.zone_of(iface)
         if self.nm_profile:
             run(["nmcli", "connection", "modify", self.nm_profile, "connection.zone", "trusted"], sudo=True)
+            self.opened = True
             # apply now if the profile is active (otherwise NetworkManager applies it when the link
             # comes up); fall back to a runtime change if NetworkManager can't reapply it
             if run(["nmcli", "device", "reapply", iface], sudo=True, check=False).returncode != 0:
-                run(["firewall-cmd", "--zone=trusted", f"--change-interface={iface}"], sudo=True, check=False)
-            self.opened = True
+                run(["firewall-cmd", "--zone=trusted", f"--change-interface={iface}"], sudo=True)
+                self.runtime_changed = True
             return f"firewalld: {iface} in zone 'trusted' (set on NetworkManager profile '{self.nm_profile}')"
-        self.prev_zone = self.zone_of(iface)
         run(["firewall-cmd", "--zone=trusted", f"--change-interface={iface}"], sudo=True)
         self.opened = True
+        self.runtime_changed = True
         return f"firewalld: {iface} moved to zone 'trusted' (runtime only; was {self.prev_zone or 'the default zone'})"
 
-    def close(self) -> None:
-        if not self.opened or not self.iface:
-            return
-        if self.nm_profile:
-            run(["nmcli", "connection", "modify", self.nm_profile, "connection.zone", ""], sudo=True, check=False)
-            run(["nmcli", "device", "reapply", self.iface], sudo=True, check=False)
-        elif self.prev_zone:
-            run(["firewall-cmd", f"--zone={self.prev_zone}", f"--change-interface={self.iface}"], sudo=True, check=False)
+    def _revert_runtime(self, iface: str) -> bool:
+        """Take the interface out of 'trusted' with firewall-cmd (back to its old zone, if any)."""
+        if self.prev_zone and self.prev_zone != "trusted":
+            cmd = ["firewall-cmd", f"--zone={self.prev_zone}", f"--change-interface={iface}"]
         else:
-            run(["firewall-cmd", "--zone=trusted", f"--remove-interface={self.iface}"], sudo=True, check=False)
+            cmd = ["firewall-cmd", "--zone=trusted", f"--remove-interface={iface}"]
+        return run(cmd, sudo=True, check=False).returncode == 0
+
+    def close(self) -> list[str]:
+        if not self.opened or not self.iface:
+            return []
+        iface, problems = self.iface, []
+        if self.nm_profile:
+            p = run(["nmcli", "connection", "modify", self.nm_profile, "connection.zone", ""], sudo=True, check=False)
+            if p.returncode != 0:
+                problems.append(f"couldn't clear the zone on NetworkManager profile '{self.nm_profile}' "
+                                f"(sudo nmcli connection modify {self.nm_profile} connection.zone '')")
+            reapplied = run(["nmcli", "device", "reapply", iface], sudo=True, check=False).returncode == 0
+            still = self.zone_of(iface) == "trusted" and self.prev_zone != "trusted"
+            if (self.runtime_changed or not reapplied or still) and not self._revert_runtime(iface):
+                problems.append(f"couldn't move {iface} out of the firewalld 'trusted' zone")
+        elif not self._revert_runtime(iface):
+            problems.append(f"couldn't move {iface} out of the firewalld 'trusted' zone")
+        if self.zone_of(iface) == "trusted" and self.prev_zone != "trusted":
+            problems.append(f"{iface} is still in the firewalld 'trusted' zone; fix with: "
+                            f"sudo firewall-cmd --zone=trusted --remove-interface={iface}")
         self.opened = False
+        return problems
 
     def blocked_hint(self, iface: str) -> str:
         return (f"firewalld may block TFTP/DHCP from the switch on {iface}. Re-run with --open-firewall, or "
@@ -128,10 +149,13 @@ class Ufw(Firewall):
         self.opened = True
         return f"ufw: added rule 'allow in on {iface}' (removed at the end)"
 
-    def close(self) -> None:
-        if self.opened and self.iface:
-            run(["ufw", "delete", "allow", "in", "on", self.iface], sudo=True, check=False)
-            self.opened = False
+    def close(self) -> list[str]:
+        if not (self.opened and self.iface):
+            return []
+        self.opened = False
+        if run(["ufw", "delete", "allow", "in", "on", self.iface], sudo=True, check=False).returncode != 0:
+            return [f"couldn't delete the ufw rule; remove it with: sudo ufw delete allow in on {self.iface}"]
+        return []
 
     def blocked_hint(self, iface: str) -> str:
         return (f"ufw may block TFTP/DHCP from the switch on {iface}. Re-run with --open-firewall, or allow "

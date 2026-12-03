@@ -949,6 +949,10 @@ class Converter:
         """Put the original Instant Access firmware back from a backup made by this script
         (`archive tar /create` of the old image directory), and boot it."""
         name = os.path.basename(backup)
+        try:
+            fwmod.check_backup_tar(backup)       # every entry gets unpacked onto the switch
+        except fwmod.FirmwareError as e:
+            raise ConversionError(str(e))
         inner = fwmod.inner_bin_md5(backup)
         if not inner:
             raise ConversionError(f"{backup} contains no .bin image")

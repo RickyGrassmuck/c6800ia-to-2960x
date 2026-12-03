@@ -210,6 +210,10 @@ class Session:
         name = os.path.basename(path)
         if not (os.path.isfile(path) and name.startswith("c6800ia-") and name.endswith(".tar")):
             raise Abort(f"{path}: expected a c6800ia-....tar backup made by this script")
+        try:
+            fwmod.check_backup_tar(path)
+        except fwmod.FirmwareError as e:
+            raise Abort(str(e))
         inner = fwmod.inner_bin_md5(path)
         if not inner:
             raise Abort(f"{path} has no .bin inside")
@@ -468,10 +472,14 @@ class Session:
                 ui.warn(f"Problem stopping dnsmasq: {e}")
         for f in self.opened:              # firewall changes are always undone
             try:
-                f.close()
-                ui.ok(f"Undid the {f.name} change" + (f" for {self.net.iface}." if self.net else "."))
+                problems = f.close()
             except Exception as e:
-                ui.warn(f"Couldn't undo the {f.name} change: {e}")
+                problems = [str(e)]
+            if problems:
+                for p in problems:
+                    ui.warn(f"Firewall ({f.name}) NOT fully restored: {p}")
+            else:
+                ui.ok(f"Undid the {f.name} change" + (f" for {self.net.iface}." if self.net else "."))
         if self.net and self.host_changed:
             keep = a.keep_network
             if ui.interactive:

@@ -24,6 +24,30 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PIDFILE = "/run/c6800-convert-dnsmasq.pid"
 
 
+def unprivileged_ids() -> tuple[int, int]:
+    """The uid/gid that root-started helpers (dnsmasq, tftp_receive.py) drop to: the user
+    running the script; if the script itself runs as root, the user who ran sudo, else
+    'nobody'. Never root."""
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        s_uid, s_gid = os.environ.get("SUDO_UID", ""), os.environ.get("SUDO_GID", "")
+        if s_uid.isdigit() and s_gid.isdigit() and int(s_uid) != 0:
+            return int(s_uid), int(s_gid)
+        nobody = pwd.getpwnam("nobody")
+        return nobody.pw_uid, nobody.pw_gid
+    return uid, gid
+
+
+def unprivileged_user() -> tuple[str, str]:
+    """unprivileged_ids() as names (dnsmasq's --user/--group take names)."""
+    uid, gid = unprivileged_ids()
+    try:
+        group = grp.getgrgid(gid).gr_name
+    except KeyError:
+        group = str(gid)
+    return pwd.getpwuid(uid).pw_name, group
+
+
 class _Proc:
     """A sudo'd background process whose output lines are logged and kept for searching."""
 
@@ -107,8 +131,8 @@ class Dnsmasq(_Proc):
                                "Debian/Ubuntu: sudo apt install dnsmasq-base)")
         # Drop to the invoking user after binding the ports, so it can read the TFTP root in the
         # session folder (home directories usually aren't readable by the 'dnsmasq' user).
-        cmd = [exe, "--no-daemon", "--conf-file=/dev/null", "--port=0",
-               f"--user={pwd.getpwuid(os.getuid()).pw_name}", f"--group={grp.getgrgid(os.getgid()).gr_name}",
+        user, group = unprivileged_user()
+        cmd = [exe, "--no-daemon", "--conf-file=/dev/null", "--port=0", f"--user={user}", f"--group={group}",
                f"--interface={self.net.iface}", "--bind-dynamic", f"--pid-file={PIDFILE}",
                "--log-facility=-", "--enable-tftp", f"--tftp-root={self.tftp_root}"]
         if self.dhcp and self.net.dhcp_range:
@@ -116,6 +140,8 @@ class Dnsmasq(_Proc):
             # created by us (owned by the user) so dnsmasq can still rewrite it after dropping root
             leasefile = os.path.join(os.path.dirname(os.path.abspath(self.logpath)), "dnsmasq.leases")
             open(leasefile, "a").close()
+            if os.getuid() == 0:
+                os.chown(leasefile, *unprivileged_ids())
             cmd += [f"--dhcp-range={lo},{hi},{self.net.netmask},1h",
                     "--dhcp-option=3", "--dhcp-option=6",            # no gateway, no DNS
                     f"--dhcp-leasefile={leasefile}"]
@@ -160,15 +186,9 @@ class Receiver(_Proc):
         """Accept exactly `name` from `peer` (the switch). The server drops root to this
         user right after binding port 69, and exits after one complete upload."""
         os.makedirs(self.dest, exist_ok=True)
-        uid, gid = os.getuid(), os.getgid()
-        if uid == 0:
-            # script itself runs as root: hand the upload to the sudo caller, else to 'nobody'
-            if os.environ.get("SUDO_UID", "").isdigit() and os.environ.get("SUDO_GID", "").isdigit():
-                uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
-            else:
-                nobody = pwd.getpwnam("nobody")
-                uid, gid = nobody.pw_uid, nobody.pw_gid
-            os.chown(self.dest, uid, gid)
+        uid, gid = unprivileged_ids()
+        if os.getuid() == 0:
+            os.chown(self.dest, uid, gid)     # the server writes here after dropping root
         self._start([sys.executable, "-I", os.path.join(HERE, "tftp_receive.py"),
                      self.net.pc_ip, self.dest, "--name", name, "--peer", peer,
                      "--uid", str(uid), "--gid", str(gid), "--max-bytes", str(max_bytes)])
