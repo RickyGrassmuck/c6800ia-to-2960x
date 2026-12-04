@@ -32,7 +32,7 @@ Watch the console output as it runs, and report anything that doesn't match what
   module is recognized.
 - Layer 3 doesn't. IOS treats the hardware as a 2960-XR and reports the IP Lite license as unlicensed.
 - It runs on **Linux only**.
-- You need your own copy of the 2960-X IOS firmware from Cisco. This project doesn't include it.
+- You need your own copy of the 2960-X IOS firmware from Cisco. This project doesn't include it. (It can be found with a quick internet search, always verify the checksum before flashing any firmware image)
 
 ## What you need
 
