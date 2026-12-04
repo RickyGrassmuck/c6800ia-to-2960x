@@ -24,7 +24,7 @@ The script uses only the Python standard library and supports Python 3.8 and lat
 ## Tests
 
 `tests/` runs the script's console and conversion code against a simulated switch on a pseudo-terminal
-(`tests/fakeswitch.py`). It needs no root, serial adapter or network. The simulator copies behaviour seen on a
+(`tests/fakeswitch.py`). It needs no root, serial adapter or network. The simulator copies behavior seen on a
 real switch's console:
 
 - syslog messages landing after prompts, inside echoed commands and in front of prompts;
@@ -84,4 +84,4 @@ inside the firmware tar, so the repository holds only the patch rules, never Cis
 ## Background
 
 - [`MANUAL.md`](MANUAL.md): the same procedure done by hand.
-- [`NOTES.md`](NOTES.md): the observed console behaviour the script's expectations are based on.
+- [`NOTES.md`](NOTES.md): the observed console behavior the script's expectations are based on.

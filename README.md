@@ -29,8 +29,8 @@ Watch the console output as it runs, and report anything that doesn't match what
 **What you get, and what you don't:**
 
 - All layer-2 features work, PoE included, and the web Device Manager is installed. The FlexStack-Plus
-  module is recognised.
-- Layer 3 doesn't. IOS treats the hardware as a 2960-XR and reports the IP Lite licence as unlicensed.
+  module is recognized.
+- Layer 3 doesn't. IOS treats the hardware as a 2960-XR and reports the IP Lite license as unlicensed.
 - It runs on **Linux only**.
 - You need your own copy of the 2960-X IOS firmware from Cisco. This project doesn't include it.
 
@@ -291,7 +291,7 @@ harmless.
 ## Further reading
 
 - [`docs/MANUAL.md`](docs/MANUAL.md): the same procedure done by hand, with the switch commands.
-- [`docs/NOTES.md`](docs/NOTES.md): the console behaviour the script is built on.
+- [`docs/NOTES.md`](docs/NOTES.md): the console behavior the script is built on.
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md): code layout, tests and the web UI patch format.
 
 ## License
