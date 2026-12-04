@@ -11,12 +11,17 @@ These notes come from the full console transcript of converting a C6800IA-48FPDR
 - **Firmware compatibility.** The board IDs in the C6800IA image's `info` file match the 2960-X E14 tar's, so
   `archive download-sw` accepts the 2960-X tar.
 - **Ports.**
-  - Gi1/0/1-48: PoE+, 30 W each.
+  - Gi1/0/1-48 (the 1 is the stack member number; see below): PoE+, 30 W each.
   - Te1/0/1-2: SFP+. `show version` says "4 TenGigE", but that's an internal count; there are 2 physical
     10G ports.
   - Fa0 is the MGMT port.
 - **PSUs and stacking.** 2 x PWR-C2-1025WAC give a 740 W PoE budget. The C2960X-STACK (FlexStack-Plus)
   module is recognised.
+- **Stack member number.** A switch can keep the member number it had in the Instant Access fabric, so
+  it may come up as switch 2 or higher: ports `Gi2/0/1-48`, PSUs `2A`/`2B`, module `2` in
+  `show power inline`. A factory reset keeps the number; `switch 2 renumber 1` and a reload changes it.
+- **Flash contents vary.** Some switches also have files such as `express_setup.debug`; the script leaves
+  files it doesn't know alone.
 - **Fans.** The fans are inside the PSUs; there's no fan-speed control. An inserted but unpowered PSU shows
   `No Input Power  Bad  Bad` and `FAN PS-2 is NOT POWERED`, and logs `%HARDWARE-5-FAN_NOT_PRESENT`.
 
@@ -44,7 +49,7 @@ These notes come from the full console transcript of converting a C6800IA-48FPDR
    `Parameters burned into parameter block.` and `The system will now restart`. It restarts by itself.
 2. **The restart.** If BOOT isn't set, the old IA image starts after the restart
    (`Cisco IOS Software, C6800IA Software`). It's safe to pull power then. The script sets BOOT before the
-   first boot to avoid this; that hasn't been tested yet.
+   first boot, so the restart comes straight back into the new IOS.
 3. **Microcode.** The next 2960-X boot prints `Boot Loader upgrade not needed`, then `Front-end Microcode IMG
    MGR: Programming device 0...` and `Microcode programming complete.` This happens only once.
 4. **Start-up.** POST runs, then `Waiting for Stack Master Election`, then `Press RETURN to get started!`.
@@ -60,6 +65,18 @@ These notes come from the full console transcript of converting a C6800IA-48FPDR
   prompts `Password:`. The console idle timeout is 10 minutes.
 - **Long commands.** These echo scrolled (`Switch#$...tail`). Pasting long lines at full speed truncated them;
   typing in 16-byte chunks 50 ms apart works.
+- **Syslog on the console.** Until `no logging console`, messages such as
+  `Mar  1 00:12:34.567: %SYS-5-CONFIG_I: Configured from console by console` arrive at any moment. Each
+  starts on a new line but isn't followed by one, so the next output continues on the same line: right
+  after a prompt (`Switch#` then the message), inside an echoed command (`...Fan  is not presentshow e`),
+  or with the prompt glued to its end (`...changed state to upSwitch#`). Right after boot, PnP and link
+  messages come every few seconds. The script ignores message lines when looking for prompts and parsing
+  output, and keeps a prompt glued to the end of one.
+- **Pagers.** IOS prints ` --More-- ` and, once a key is pressed, erases it with 9 backspaces, 8 spaces and
+  9 backspaces. The boot loader's ` -- MORE --` stays on screen. `terminal length 0` is set after each boot.
+- **Setup dialog and type-ahead.** An Enter pressed during the PnP wait is kept and consumed by the dialog
+  (`% Please answer 'yes' or 'no'.` and the question again). Only the last copy of the question may be
+  answered; answering both types `no` at `Switch>`, which IOS looks up as a host name.
 - **MGMT port.** `FastEthernet0` is routed with no VRF, and TFTP/archive work over it. The boot loader's
   IP settings don't carry into IOS.
 - **`show env all`.** The keyword is `env`; `show environment all` also works.

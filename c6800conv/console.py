@@ -28,9 +28,16 @@ IOS_PROMPT = re.compile(r"^([A-Za-z0-9_.-]+)(\([a-z0-9-]+\))?([>#]) ?$")
 LOADER_PROMPT = re.compile(r"^switch: ?$")
 ANY_PROMPT = re.compile(IOS_PROMPT.pattern + "|" + LOADER_PROMPT.pattern)
 PAGER_TAIL = re.compile(r"(?:-- ?MORE ?--|--More--) *$")
-PAGER_ANY = re.compile(r"-- ?MORE ?--|--More--")
 IOS_ERROR = re.compile(r"(?m)^% (?:Invalid input|Incomplete command|Ambiguous command|Unknown command|"
                        r"Bad (?:IP )?address|Please answer)|^%Error|^% ?ERROR|^ERROR:")
+# Syslog messages IOS prints on the console whenever something happens ("logging console" is on
+# until session_setup turns it off). Each starts on a new line but is NOT followed by one, so it can
+# land right after a prompt or in the middle of a command being echoed, e.g.
+#   "Switch#\r\nMar  1 00:12:34.567: %SYS-5-CONFIG_I: Configured from console by console"
+#   "*Mar  1 00:00:34.141: Read env variable - LICENSE_BOOT_LEVEL = "
+SYSLOG_LINE = re.compile(
+    r"\n(?:\d+: )?[*.]?(?:[A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d(?:\.\d+)?(?: [A-Z]{2,5})?: "
+    r"(?:%[A-Z0-9_]+-\d-[A-Z0-9_]+: )?|%[A-Z0-9_]+-\d-[A-Z0-9_]+: )[^\n]*")
 
 
 class ConsoleError(Exception):
@@ -61,6 +68,23 @@ def clean_append(prev: str, raw: str) -> str:
     return base + "".join(tail)
 
 
+def strip_syslog(text: str, host: str = "Switch") -> str:
+    """Cleaned console text without syslog message lines (to find prompts and parse output).
+    Output that follows a message lands on the same line, so a prompt printed right after one
+    ends up at the end of it ("...changed state to upSwitch#"): that prompt is kept."""
+    tail = re.compile(re.escape(host) + r"(?:\([a-z0-9-]+\))?[>#] ?$")
+
+    def drop(m: re.Match) -> str:
+        p = tail.search(m.group(0))
+        return "\n" + p.group(0) if p else ""
+    return SYSLOG_LINE.sub(drop, text)
+
+
+def last_line(text: str, host: str = "Switch") -> str:
+    """The last line of cleaned console text, ignoring syslog messages."""
+    return strip_syslog(text, host).rstrip("\n").rsplit("\n", 1)[-1].strip()
+
+
 def other_openers(path: str) -> list[str]:
     """Best effort: our own processes (e.g. picocom, screen) that hold the tty open."""
     real = os.path.realpath(path)
@@ -87,6 +111,7 @@ class Console:
         self.mirror = mirror
         self.secrets: list[str] = []
         self.on_send: Callable[[str], None] | None = None
+        self.host = "Switch"          # hostname from the last IOS prompt (see strip_syslog)
         self._raw = bytearray()
         self._lock = threading.Lock()
         self._log: BinaryIO | None = open(raw_log, "ab")
@@ -261,22 +286,28 @@ class Stream:
         self._rawlen = 0
         self.text = ""
         self.pos = 0            # everything before this offset has been consumed by expect()
-        self._pagers_answered = 0
+        self._pager_at = -1     # bytes received when the last pager was answered
+
+    @property
+    def received(self) -> int:
+        """Bytes received since the start (grows even when backspaces shorten `text`)."""
+        return self._rawlen
 
     def update(self) -> str:
         raw = self.con.raw_since(self.start + self._rawlen)
         if raw:
             self._rawlen += len(raw)
             self.text = clean_append(self.text, raw)
-        if self.pager and PAGER_TAIL.search(self.text[-30:]):
-            n = len(PAGER_ANY.findall(self.text))
-            if n > self._pagers_answered and self.con.idle_for() > 0.3:
-                self._pagers_answered = n
-                self.con.send(" ")
+        # IOS erases "--More--" with backspaces once it's answered, so pagers can't be counted in
+        # the text: answer one whenever it's at the end and output has arrived since the last answer.
+        if self.pager and self._rawlen != self._pager_at and \
+                PAGER_TAIL.search(strip_syslog(self.text[-400:], self.con.host)[-30:]) and self.con.idle_for() > 0.3:
+            self._pager_at = self._rawlen
+            self.con.send(" ")
         return self.text
 
     def last_line(self) -> str:
-        return self.text.rstrip("\n").rsplit("\n", 1)[-1].strip()
+        return last_line(self.text, self.con.host)
 
     def expect(self, patterns: Iterable[tuple[str, re.Pattern | str]], timeout: float,
                heartbeat: Callable[[float, float], None] | None = None,
@@ -354,19 +385,25 @@ def run(con: Console, command: str, *, prompt: re.Pattern = ANY_PROMPT,
     while True:
         con.check_alive()
         text = s.update()
+        view = strip_syslog(text, con.host)
         for i, (rx, ans) in enumerate(rules):
-            if i not in used and rx.search(text):
+            if i not in used and rx.search(view):
                 used.add(i)
                 time.sleep(0.3)
                 con.send(ans + "\r")
                 deadline = time.time() + timeout
-        lines = text.rstrip("\n").split("\n")
+        lines = view.rstrip("\n").split("\n")
         last = lines[-1].strip()
-        echoed = not echo_tail or echo_tail in text
-        if len(lines) >= 2 and echoed and prompt.match(last) and con.idle_for() > 0.25:
-            return _result(command, text, last)
-        if any(e.search(text) for e in ends):
-            return _result(command, text, "")
+        idle = con.idle_for()
+        # A syslog message can split the echo; then a prompt after 2 quiet seconds is accepted.
+        echoed = not echo_tail or echo_tail in text or idle > 2
+        if len(lines) >= 2 and echoed and prompt.match(last) and idle > 0.25:
+            m = IOS_PROMPT.match(last)
+            if m and m.group(1) != con.host and not lines[-1].startswith(" "):
+                con.host = m.group(1)
+            return _result(command, text, view, last)
+        if any(e.search(view) for e in ends):
+            return _result(command, text, view, "")
         now = time.time()
         if now > deadline:
             raise ConsoleTimeout(f"the prompt after '{command}'", text)
@@ -376,8 +413,8 @@ def run(con: Console, command: str, *, prompt: re.Pattern = ANY_PROMPT,
         time.sleep(0.15)
 
 
-def _result(command: str, text: str, prompt: str) -> Result:
-    lines = text.rstrip("\n").split("\n")
+def _result(command: str, text: str, view: str, prompt: str) -> Result:
+    lines = view.rstrip("\n").split("\n")
     body = lines[1:-1] if prompt else lines[1:]
     output = "\n".join(l.replace(" --More-- ", "") for l in body)
     errors = [l.strip() for l in output.split("\n") if IOS_ERROR.match(l.strip())]

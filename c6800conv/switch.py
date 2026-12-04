@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 
 from .ui import UI
-from .console import (IOS_PROMPT, LOADER_PROMPT, Console, ConsoleError, Result, Stream, run)
+from .console import IOS_PROMPT, LOADER_PROMPT, Console, Result, Stream, run
 
 
 class SwitchError(Exception):
@@ -191,18 +191,30 @@ def port_short(port: str) -> str:
     return prefix + m.group(2)
 
 
-def wake(con: Console, wait: float = 3.0) -> tuple[str, Stream]:
+def wake(con: Console, wait: float = 3.0, settle: float = 1.0, max_wait: float = 12.0) -> tuple[str, Stream]:
     """Press Enter and classify what's on the console:
-    'loader', 'ios', 'dialog', 'press-return', 'busy' (output still streaming), 'silent'."""
+    'loader', 'ios', 'dialog', 'press-return', 'busy' (output still streaming), 'silent'
+    (nothing at all), 'unclear' (a few characters, then nothing: ask again).
+
+    Waits at least `wait` seconds, and then until the output has paused for `settle` seconds
+    (at most `max_wait`), so a short stall in the middle of a prompt isn't mistaken for a
+    booting switch. Returns early once a prompt has been printed and the console is quiet."""
     s = Stream(con)
     con.send("\r")
     t0 = time.time()
-    while time.time() - t0 < wait:
+    while True:
         time.sleep(0.3)
         s.update()
+        elapsed, idle = time.time() - t0, con.idle_for()
+        last = s.last_line()
+        if elapsed >= 0.6 and idle >= 0.5 and s.received and (LOADER_PROMPT.match(last) or IOS_PROMPT.match(last)):
+            break
+        if elapsed >= wait and (idle >= settle or elapsed >= max_wait):
+            break
     text = s.update()
-    last = s.last_line()
-    if "initial configuration dialog" in text[-400:] and last.endswith("[yes/no]:"):
+    last = s.last_line()                  # ignores syslog messages that follow a prompt
+    raw_last = text.rstrip("\n").rsplit("\n", 1)[-1].strip()   # the question may follow a syslog message
+    if "initial configuration dialog" in text[-400:] and raw_last.endswith("[yes/no]:"):
         return "dialog", s
     if LOADER_PROMPT.match(last):
         return "loader", s
@@ -210,8 +222,8 @@ def wake(con: Console, wait: float = 3.0) -> tuple[str, Stream]:
         return "ios", s
     if "RETURN to get started" in text:
         return "press-return", s
-    if con.idle_for() < 1.0 and len(text) > 40:
-        return "busy", s
     if not text.strip():
         return "silent", s
-    return "busy", s
+    if con.idle_for() < settle or len(text) > 40:
+        return "busy", s
+    return "unclear", s

@@ -1,0 +1,64 @@
+# Tests against the simulated switch (tests/fakeswitch.py): no hardware, root or network needed.
+#
+# Sized for the free plan on a private repository (2,000 Linux minutes a month, each job billed
+# rounded up to the minute):
+#   quick      pushes to main and pull requests that touch code: compile + import on the oldest
+#              supported Python, console tests on a current one (~2-3 minutes)
+#   scenarios  pull requests to main and manual runs: every whole-conversion scenario, run in
+#              parallel inside one job (~6 minutes) instead of a matrix of 11 billed jobs
+# Docs-only changes run nothing; a newer push cancels the run it replaces.
+name: tests
+
+on:
+  push:
+    branches: [main]          # other branches are tested through their pull request
+    paths: ["c6800conv/**", "tests/**", "c6800-convert", ".github/workflows/tests.yml"]
+  pull_request:
+    paths: ["c6800conv/**", "tests/**", "c6800-convert", ".github/workflows/tests.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Compile and import on Python 3.8 (oldest supported)
+        run: |
+          uv run --no-project --python 3.8 python - <<'EOF'
+          import glob, py_compile, sys
+          sys.path[:0] = [".", "tests"]
+          for f in sorted(glob.glob("c6800conv/*.py") + glob.glob("tests/*.py")):
+              py_compile.compile(f, doraise=True)
+          import c6800conv.cli, c6800conv.procedure, c6800conv.tftp_receive
+          import fakeswitch, simrun, test_console, test_scenarios
+          print(sys.version.split()[0], "ok")
+          EOF
+      - name: Console tests (Python 3.13)
+        run: uv run --no-project --python 3.13 python tests/run_all.py --only console
+
+  scenarios:
+    needs: quick
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Whole conversions and restore against the simulated switch
+        run: uv run --no-project --python 3.13 python tests/run_all.py --logs sim-logs
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-logs
+          path: sim-logs/
+          retention-days: 7

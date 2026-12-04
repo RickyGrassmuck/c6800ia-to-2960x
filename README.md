@@ -7,9 +7,15 @@ The C6800IA-48FPD/48FPDR/48TD and similar models are 2960-X hardware. Out of the
 "Instant Access" firmware, which only works as a remote line card of a Catalyst 6500/6800 parent.
 After loading regular 2960-X IOS they work as independent managed switches: 48 x 1G PoE+, 2 x 10G SFP+, FlexStack-Plus.
 
-> **Status:** v0.2. Written from a complete, logged manual conversion of a C6800IA-48FPDR.
-> The script itself has **not yet been run end-to-end on hardware**. Read the console output as it runs,
-> and report anything that doesn't match.
+![A full conversion of a C6800IA-48FPDR, sped up](docs/demo.gif)
+
+*A real conversion (about an hour), sped up to 80 seconds. Long switch output and waits are shortened,
+and serial numbers and MAC addresses are replaced. Made with [`tools/make_demo.py`](tools/make_demo.py)
+and [agg](https://github.com/asciinema/agg) from the session's logs.*
+
+> **Status:** v0.2. Converted a C6800IA-48FPDR end to end on real hardware, including the web UI patch,
+> backup, health checks, port/PoE/VLAN tests and the reset. Read the console output as it runs, and report
+> anything that doesn't match.
 
 ## What the script does
 
@@ -238,6 +244,31 @@ inside the firmware tar, so the repository holds only the patch rules, never Cis
 
 See [`docs/MANUAL.md`](docs/MANUAL.md) for the same procedure by hand, and [`docs/NOTES.md`](docs/NOTES.md)
 for the observed console behaviour the script is built on.
+
+## Tests
+
+`tests/` runs the script's console and conversion code against a simulated switch on a pseudo-terminal
+(`tests/fakeswitch.py`). It needs no root, serial adapter or network. The simulator copies behaviour seen on a
+real switch's console:
+- syslog messages landing after prompts, inside echoed commands and in front of prompts;
+- erased `--More--` pagers and scrolled long lines;
+- the boot-loader upgrade restart and the PnP delay before the setup dialog;
+- Enter presses kept for the dialog;
+- optional latency spikes: output stalls of up to a few seconds and slow commands.
+
+It uses fake firmware and serial numbers.
+
+```bash
+python3 tests/run_all.py                           # everything, scenarios in parallel, ~5 min
+python3 tests/run_all.py --only console            # console handling only, ~1.5 min
+python3 tests/test_scenarios.py storm-1 /tmp/sim   # one scenario, keeping its console.log / script.log
+```
+
+GitHub Actions (`.github/workflows/tests.yml`) runs:
+- **pushes to `main` and every pull request:** the console tests, plus a compile/import check on Python 3.8;
+- **pull requests to `main`, and manual runs from the Actions tab:** the whole-conversion scenarios.
+
+Changes that touch only docs don't start a run.
 
 ## Disclaimer
 
