@@ -59,7 +59,7 @@ Watch the console output as it runs, and report anything that doesn't match what
 **Firmware**
 
 - `c2960x-universalk9-tar.<version>.tar` from Cisco, plus the MD5 Cisco publishes for it. Downloading it
-  needs a Cisco account with the right entitlement.
+  needs a Cisco account with the right entitlement. (or search around the internet but do so with caution and check the file hashes).
 - Tested release: `c2960x-universalk9-tar.152-7.E14.tar`, MD5 `158c9f369bae8d8c146d7ee711233ac1`.
 - A bare `.bin` image also works, but you won't get the web Device Manager.
 
